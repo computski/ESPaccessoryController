@@ -14,6 +14,12 @@
             background-color: lightgreen;
         }
 
+
+.outlined-circle {
+    color: lightgreen;
+    }
+
+
         .nominal {
             visibility: hidden;
         }
