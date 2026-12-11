@@ -56,6 +56,7 @@ void getHardware(AsyncWebServerRequest* request) {
 	doc["heap"] = ESP.getFreeHeap();
 	
 	
+	
 	//We can avoid a String class, but need to guesstimate a useful buffer size
 	char jsonChar[512];
 	serializeJsonPretty(doc, jsonChar, sizeof(jsonChar));
@@ -107,28 +108,15 @@ void nsACCweb::startWebServices() {
 	web.begin();
 	Serial.println(F("HTTP server started. Websockets started"));
 
-	/*
-	// Start the websocket server, hardcoded to port 81
-	webSocket = new WebSocketsServer(81);
-		
-	//ping clients every 8 seconds.  If no pong response after 2 retries (3 seconds apart), forcefully close the slot.
-	webSocket->enableHeartbeat(8000, 3000, 2); // ping 8 sec, pong 3, 2 retry
-	webSocket->begin();
-	webSocket->onEvent(webSocketEvent); // if there's an incoming websocket message, go to function 'webSocketEvent'
-	Serial.println("WebSocket start");
-	*/
+	
 
 
 	//2026-07-26 allow user to find device via http://ACC_ESP.local rather than using the assigned IP address
-	//note that browsing to ESP_ACC gives a connection refused error as we are not running a web server
-
+	
 	if (!MDNS.begin(nsESPaccessory::bootController.MDNS)) {
 		Serial.println("Error setting up MDNS responder!");
 	}
 }
-
-
-
 
 
 
@@ -215,35 +203,22 @@ void nsACCweb::sendJson(JsonDocument out) {
 }
 
 
-//Avoid String class - this seems to cause a crash
-/*
-void nsACCweb::sendJson(JsonObject& out) {
-	// Allocate a safe static block on the stack
-	char payload[5000];
 
-	// Serialize directly into our character array
-	size_t len = serializeJson(out, payload, sizeof(payload));
 
-	// Send raw buffer data across all clients asynchronously
-	if (len > 0 && len < sizeof(payload)) {
-		ws.textAll((uint8_t*)payload, len);
-	}
+
+/// <summary>
+/// sends a hardware status message to any open webpage so that it can show the most recent client connection status without
+/// using the poll method which would overwrite any edits the user is working on
+/// </summary>
+void nsACCweb::sendHardwareStatus(void) {
+	using namespace nsESPaccessory;
+	JsonDocument out;
+	out["page"] = "hardware";
+	out["action"] = "status";
+	out["tcpConnected"] = nsESPaccessory::tcpConnected();
+	sendJson(out);
+
 }
-
-void nsACCweb::sendJson(JsonDocument out) {
-	// Allocate a safe static block on the stack
-	char payload[5000];
-
-	// Serialize directly into our character array
-	size_t len = serializeJson(out, payload, sizeof(payload));
-
-	// Send raw buffer data across all clients asynchronously
-	if (len > 0 && len < sizeof(payload)) {
-		ws.textAll((uint8_t*)payload, len);
-	}
-}
-
-*/
 
 
 
@@ -354,10 +329,31 @@ void nsACCweb::processHardware(JsonDocument& doc) {
 		}
 
 		v = doc["mode"];
+		//2026-11-13 changed this to report the actual char as we need to know if we are an auto discover mode or not.
+		//need to validate S|L|J|D|C
+		//note also that a null written to STA_SSID will need to force L mode.  You cannot be a client if you have no STA_SSID to connect to.
 		if (v != nullptr) {
-			bootController.Mode = (strcmp(v, "Controller") == 0) ? 'S' : 'C';
+			switch(v[0]) {
+				case 'S':
+				case 'L':
+				case 'J':
+				case 'D':
+					bootController.Mode = v[0];
+					break;
+				default:
+					bootController.Mode = 'C';
+			}
 			bootController.isDirty = true;
 		}
+
+		//clients are C:manual config | J:jrmi client autodiscover | D:dcc-esp autodiscover
+		//servers are S:standalone server | L:standalone wifi server
+		//i.e. setting STA_SSID will force mode to L.  acc_esp cannot run as a client when its hosting an AP because its not expecting to support
+		//acc_esp clients itself.
+
+		//today we select run-as client or controller.  but controller only makes sense for L and S modes, and the other 3 are client modes.
+		//mode actually maps to the tcp-mode dropdown and the client/controller dropdown and is locked into whether we are running as an AP or not.
+
 
 		v = doc["I2C"];
 		if (v != nullptr) {
@@ -368,12 +364,7 @@ void nsACCweb::processHardware(JsonDocument& doc) {
 		out["action"] = bootController.isDirty ? "ok" : "fail";
 		if (bootController.isDirty)	eePutSettings();
 
-
 	}//end write
-
-
-
-
 
 
 	out["wsUri"] = getWsUri();
@@ -388,7 +379,10 @@ void nsACCweb::processHardware(JsonDocument& doc) {
 	snprintf(buffer, sizeof(buffer), "%02X:%02X:%02X:%02X:%02X:%02X", mac[5], mac[4], mac[3], mac[2], mac[1], mac[0]);
 	out["mac"] = buffer;
 
-	out["mode"] = bootController.Mode == 'C' ? "Client" : "Controller";
+	char buff[3];
+	buff[0] = bootController.Mode;
+	buff[1] = '\0';
+	out["mode"] = buff;
 	out["version"] = bootController.softwareVersion;
 	out["loconetIP"] = bootController.tcpIP;
 	out["loconetPort"] = bootController.tcpPort;
@@ -396,9 +390,9 @@ void nsACCweb::processHardware(JsonDocument& doc) {
 	out["STA_pwd"] = bootController.STA_pwd[0] == '\0' ? "none" : "*****";
 	out["networkIP"] = WiFi.localIP().toString();  //when connected to a router
 	out["I2C"] = bootController.hasPCA9685modules;
-	
-	sendJson(out);
+	out["tcpConnected"] = nsESPaccessory::tcpConnected();
 
+	sendJson(out);
 }
 
 
@@ -712,14 +706,39 @@ std::string nsACCweb::getWsUri() {
 #pragma endregion
 
 
-void nsACCweb::discoverMyLaptop() {
-	Serial.println("Scanning local network for laptop services...");
+bool nsACCweb::discoverJRMI(IPAddress &ip, uint16_t &port) {
+	// Query for devices broadcasting an HTTP service ('http' over 'tcp')
+	// Look for "_loconetovertcpserver._tcp.local."
+	int n = MDNS.queryService("loconetovertcpserver", "tcp");
+	if (n == 0)  return false; 
+	//return the first of possible multiple discoveries
+	ip = MDNS.IP(0);
+	port = MDNS.port(0);
+	return true;
+}
+
+bool nsACCweb::discoverDCCESP(IPAddress& ip, uint16_t& port) {
+	// Query for devices broadcasting an HTTP service ('http' over 'tcp'). In this case a dcc_esp service
+	int n = MDNS.queryService("dcc_esp", "tcp");  //we are looking for the service name "dcc_esp" over TCP
+	if (n == 0)  return false;
+	//return the first of possible multiple discoveries
+	ip = MDNS.IP(0);
+	port = MDNS.port(0);
+	return true;
+}
+
+
+
+
+
+void nsACCweb::discoverMyDCC() {
+	Serial.println("Scanning for dcc_esp...");
 
 	// Query for devices broadcasting an HTTP service ('http' over 'tcp')
 	int n = MDNS.queryService("dcc_esp", "tcp");  //we are looking for the service name "dcc_esp" over TCP
 
 	if (n == 0) {
-		Serial.println("No services found. Is the laptop advertising?");
+		Serial.println("No services found. Is dcc_esp active?");
 	}
 	else {
 		Serial.printf("%d service(s) found:\n", n);
@@ -744,7 +763,7 @@ void nsACCweb::discoverMyLaptop() {
 	}
 }
 
-void nsACCweb::discoverMyLaptopAlt() {
+void nsACCweb::discoverMyJRMI() {
 	//COOL.  This works.  we can discover the JRMI service on the laptop along with its IP and port.
 	//we will add a checkbox "auto discover JRMI".  and also need to add a "connected" indicator
 	//the user also has the option to manually enter dcc_esp as the host
@@ -775,29 +794,5 @@ void nsACCweb::discoverMyLaptopAlt() {
 		}
 	}
 
-
-	/*
-	// Replace with your EXACT Windows Computer Name (Case-insensitive, NO ".local")
-	const char* laptop_hostname = "HP-Ultra-5";
-
-	IPAddress laptopIP;
-	Serial.printf("Asking router DNS to resolve: %s\n", laptop_hostname);
-
-	// Standard DNS lookup through your router
-	int result = WiFi.hostByName(laptop_hostname, laptopIP);
-
-	if (result == 1) {
-		Serial.print("Success! Laptop IP Address: ");
-		Serial.println(laptopIP);
-	}
-	else {
-		Serial.println("Router DNS could not resolve the hostname.");
-	}
-
-	
-	Its too hard to find the laptop reliably.  so unfortunatley you need to reserve DNS your laptop on your router and then use this IP.
-	manually entering it into the loconet ip on the acc_esp.  ideally i wanted to just enter the laptop name as a string.
-	
-	*/
 
 }

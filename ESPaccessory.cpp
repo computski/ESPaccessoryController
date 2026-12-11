@@ -75,15 +75,22 @@ https://www.google.com/search?q=Adafruit+PWM+Servo+Driver+Library+causes+esp8266
 
 /*Commands, uppercase set the wifi and TCP server params
 
-S=set SSID
-W=set SSID pwd
+S=set network SSID-STA
+W=set network SSID-STA pwd
 T=set TCP server IP
 P=set TCP server port
-D=dump param buffer
+D=dump param buffer.   DELETED.
 R=reboot
 M=mode;  //toggles client or server
 X=dump WIFI and server params
+J=search for JRMI ip:port and report this
+K=search for DCC_ESP ip:port and report this
 V = verbose
+
+2026-11-15 have removed all turnout/aspect/sensor/MAS programming from serial.  It is now accomplished via the web interface only
+the serial commands now
+
+
 
 commands from servo
 SERVO SET-UP command is: s pin,addr,swing,invert,[continuous] 
@@ -167,13 +174,12 @@ using namespace nsESPaccessory;
 ///note, IP addresses are stored as a string to allow more easy editing in a web window or serial
 
 
-
-uint8_t bankSelect = 0;
-
 /*Modes;
 * C: connect via wifi to STA SSID and act as a client (i.e. when using with ESP_DCC_controller project)
 * S: connect via wifi to STA SSID and act as a loconet host (JRMI panel pro interworks directly with this module)
 * L: act as a standalone wifi AP and act as a loconet host (JRMI panel pro interworks directly with this module)
+* J: connect via wifi to STA SSID and look for a JMRI server on the network. connect as client.
+* D: connect via wifi to STA SSID and look for a DCC_ESP server on the network. connect as client.
 */
 
 
@@ -191,6 +197,7 @@ enum RELAY {
 	S_TCP_CONNECTED_AS_CLIENT,
 	S_TCP_RECONNECT_AS_CLIENT,
 	S_TCP_PENDING_CONNECT_AS_CLIENT
+	
 };
 
 
@@ -210,10 +217,6 @@ static uint8_t deviceState = S_BOOT_WIFI_AP_LOCONET_HOST;
 //void payloadTimerCallback(void* pArg);
 static os_timer_t payloadTimer;
 
-
-
-
-
 bool MAScommandSync;
 
 /*servo control.  VIRTUALSERVO is each virtualised device with its params.  Commanded over serial for testing
@@ -223,10 +226,7 @@ Adafruit_PWMServoDriver PCAbank1 = Adafruit_PWMServoDriver(0x40);
 Adafruit_PWMServoDriver PCAbank2 = Adafruit_PWMServoDriver(0x41);
 
 
-//function declaraions
-uint8_t parseBracketedParameters(char* token, uint8_t* result);
-bool validatePin(int p);
-bool validateAddress(int address);
+
 uint8_t assertMASoutput(VIRTUALSERVO vs,uint8_t bank);
 
 
@@ -253,7 +253,6 @@ void eeGetSettings(void);
 void checkSerial(void);
 static void sendEnqueuedMessages();
 static void PCAservoWrite(VIRTUALSERVO *vs, uint8_t bank, bool attach);
-static void prompt(bool ok=false);
 
 bool verbose;
 
@@ -350,23 +349,16 @@ void nsESPaccessory::ESPaccessorySetup() {
 	
 	Serial.println(F("For help use ?"));
 
-	//choose boot mode
-	switch (bootController.Mode) {
-	case 'C':
-		//boot as a client on building wifi, to interwork with my ESP_DCC_Controller project or JMRI loconet server
-		deviceState = S_BOOT_WIFI_STA_LOCONET_CLIENT;
-		WiFi.mode(WIFI_STA);
-		//WiFi.setHostname("ACCESP");
-		WiFi.setHostname(bootController.STA_SSID);
-		Serial.printf("Connecting to Wifi %s", bootController.STA_SSID);
-		WiFi.begin(bootController.STA_SSID, bootController.STA_pwd);
-		break;
-	case 'L':
-		//boot as a complete standalone AP running a loconet server
-		{//scope block
-		deviceState = S_BOOT_WIFI_AP_LOCONET_HOST;
+	//lambda function to boot as AP.
+	auto bootAP = []() {
 		WiFi.mode(WIFI_AP);
-		WiFi.setHostname("ACC_ESP");
+		//if AP_SSID is >=7 chars use it, else default to ACC_ESP
+		if (strlen(bootController.AP_SSID) >= 7) {
+			WiFi.setHostname(bootController.AP_SSID);
+		}
+		else {
+			WiFi.setHostname("ACC_ESP");
+		}
 		//wait for the softAP to start, then set the ip address
 		delayMicroseconds(500);
 		//IPAddress class requires the address to be provided as 4 octets
@@ -378,60 +370,84 @@ void nsESPaccessory::ESPaccessorySetup() {
 		WiFi.softAP(bootController.AP_SSID, bootController.AP_pwd);
 		Serial.print(F("AP started "));
 		Serial.println(WiFi.softAPIP().toString());
-		}
-		break;
-	case 'S':
-	default:
-		//boot as a loconet server on the building wifi
-		deviceState = S_BOOT_WIFI_AP_LOCONET_HOST;
+		};
+
+
+	//lambda function to boot as STA with fallback to AP if it fails to connect to the home wifi.
+	//this is a safety feature to allow the user to connect to the AP and fix the wifi settings
+	auto bootSTA= [bootAP]() {
 		WiFi.mode(WIFI_STA);
 		WiFi.setHostname(bootController.STA_SSID);
 		Serial.printf("Connecting to Wifi %s", bootController.STA_SSID);
 		WiFi.begin(bootController.STA_SSID, bootController.STA_pwd);
-	}
-
-	//for wifi client modes, wait for connection
-
-	switch (bootController.Mode) {
-	case 'L':  //standalone system
-		bootTCPserver();
-		break;
-
-	case 'C':	//loconet client on home Wifi
-	case 'S':   //loconet server on home Wifi
-	default:    //loconet server on home Wifi
 		long dotTimer = millis();
+		uint8_t timeout = 0;
 		while (WiFi.status() != WL_CONNECTED) {
 			checkSerial();
 			if (millis() - dotTimer >= 500) {
 				Serial.print('.');
 				dotTimer = millis();
+				//2026-11-11 add a timeout after 20 sec, revert to boot as an AP.  This is a safety feature to allow the user to connect to the AP and fix the wifi settings
+				if (timeout++ > 40) {  // 40 * 500ms = 20 seconds
+					Serial.println(F("\nTimeout connecting to WiFi, reverting to AP mode"));
+					//note we need to add bootAP() to the lambda capture list to use it here
+					bootAP();
+					//override state
+					deviceState = S_BOOT_WIFI_AP_LOCONET_HOST;
+					bootController.Mode = 'L';
+					return;
+				}
 			}
 		}
 		//want the ESP to auto reconnect the WiFi if it fails
 		WiFi.setAutoReconnect(true);
 		Serial.print("Wifi Connected, IP address: ");
 		Serial.println(WiFi.localIP().toString());
-		if (bootController.Mode == 'C') {
-			bootTCPclient();
-		}
-		else {
-			bootTCPserver();
-		}
-		break;
-		
-	}
-	
-	
+		};
 
+
+	//choose boot mode and try to boot as requested.
+	switch (bootController.Mode) {
+	case 'L':
+		//boot as a complete standalone AP running a loconet server
+		deviceState = S_BOOT_WIFI_AP_LOCONET_HOST;
+		bootAP();
+		break;
+	case 'S':
+		//boot as a loconet server on the building wifi
+		deviceState = S_BOOT_WIFI_AP_LOCONET_HOST;
+		bootSTA();
+		break;
+	
+	default:
+		//this is J|D|C
+		//boot as a client on building wifi (or on the DCC-ESP local AP).  aquire TCP/PORT manually 'C' or automatically J|D
+		deviceState = S_BOOT_WIFI_STA_LOCONET_CLIENT; 
+		//bootSTA handles fallback to booting as AP.
+		bootSTA();
+		break;
+	}
+
+
+	//confirm how we have booted, and start TCPserver or TCPclient as appropriate.  
+	switch (bootController.Mode) {
+	case 'L':  //standalone system
+	case 'S':   //loconet server on home Wifi
+		bootTCPserver();
+		break;
+
+	default:    //loconet client on home Wifi
+		bootTCPclient();
+		break;
+	}
+		
+		
 
 
 	//https://sub.nanona.fi/esp8266/hello-world.html
 	os_timer_setfn(&servoTimer, (os_timer_func_t*)processServo, NULL);
 	os_timer_arm(&servoTimer, SERVO_TIMEOUT, true);
 	
-	
-
 }
 
 
@@ -545,42 +561,76 @@ void onConnect(void* arg, AsyncClient* client) {
 	//in host mode, this is a new client connecting to us.
 
 
-	if (bootController.Mode == 'C') {
-		Serial.printf("\nclient connected to %s on port %d \n", TCPserverIP.toString().c_str(), bootController.tcpPort);
+
+	switch (bootController.Mode) {
+	case 'L':
+	case 'S':
+		//we are the host, and the client has a remoteIP
+		Serial.printf("\nclient connection from %s\n", client->remoteIP().toString().c_str());;
+		clientX = client;
+		break;
+	default:
+		Serial.printf("\nconnected as client to %s on port %d \n", TCPserverIP.toString().c_str(), bootController.tcpPort);
 		deviceState = S_TCP_CONNECTED_AS_CLIENT;
 		heartbeat(client);
 		clientX = client;
 		os_timer_arm(&hearbeatTimer, 10000, true); // schedule for reply to server at next 10s
-
-	}
-	else {
-		//we are the host, and the client has a remoteIP
-		Serial.printf("\nclient connection from %s\n", client->remoteIP());;
-		clientX = client;
 	}
 
+	//notify any open web pages of this change
+	nsACCweb::sendHardwareStatus();
 }
 
 void onDisconnect(void* arg, AsyncClient* client) {
 	Serial.printf("\nclient disconnected\n");
-	if (bootController.Mode == 'C') {
-		deviceState = S_TCP_RECONNECT_AS_CLIENT;
-		os_timer_disarm(&hearbeatTimer);
-		clientX = nullptr;
-	}
-	else {
+	switch (bootController.Mode) {
+	case 'L':
+	case 'S':
 		//we are the host so no need to nullptr clientX which is our server
 		Serial.printf("\nremote client disconnected\n");
 		os_timer_disarm(&hearbeatTimer);
 		clientX = nullptr;
+		break;
+	default:
+		//clients of all types need to attempt a reconnect
+		deviceState = S_TCP_RECONNECT_AS_CLIENT;
+		os_timer_disarm(&hearbeatTimer);
+		clientX = nullptr;
+
 	}
 
+	//notify any open web pages of this change
+	nsACCweb::sendHardwareStatus();
 }
 
 void bootTCPclient(void) {
-	uint8_t myIP[4];
-	stringIPtoArray(bootController.tcpIP, myIP);
-	TCPserverIP = IPAddress(myIP);
+	uint16_t myPort;
+	bool useManual = true;
+	
+	switch (bootController.Mode){
+	case 'J':
+		useManual = !nsACCweb::discoverJRMI(TCPserverIP, myPort);
+		break;
+	case 'D':
+		useManual = !nsACCweb::discoverDCCESP(TCPserverIP, myPort);
+		break;
+	}
+
+	if (useManual) {
+		//default is the manually configured ip:port
+		Serial.println(F("Revert to manual configured TCP server ip:port"));
+		uint8_t tempIP[4];
+		stringIPtoArray(bootController.tcpIP, tempIP);
+		TCPserverIP = IPAddress(tempIP);
+		myPort = bootController.tcpPort;
+	}
+	else {
+	//for auto discovered ip:port update bootController so these values display on the web page
+	//but do not write them back to eeprom as we don't wish to overwrite the manual settings
+		bootController.tcpPort = myPort;
+		strncpy(bootController.tcpIP, TCPserverIP.toString().c_str(), sizeof(bootController.tcpIP));
+	}
+
 
 	Serial.printf("Attempt connect to TCP server %s on port %d\n", TCPserverIP.toString().c_str(), bootController.tcpPort);
 
@@ -590,7 +640,6 @@ void bootTCPclient(void) {
 
 	//client->onError(&onError, client);
 	client->onDisconnect(&onDisconnect, client);
-
 	client->connect(TCPserverIP, bootController.tcpPort);
 
 	//does it reconnect automatically? NO.  You need to destroy object by setting a nullptr;
@@ -692,6 +741,7 @@ void stringIPtoArray(char* s, uint8_t* myIP) {
 
 /// <summary>
 /// Read incoming serial commands and action
+/// 2026-11-15 these a greatly reduced, banks are no longer programmed via serial
 /// </summary>
 void checkSerial(void) {
 	
@@ -699,11 +749,8 @@ void checkSerial(void) {
 	char SerialBuffer[64];
 	Serial.readString().toCharArray(SerialBuffer, 64);
 
-		//Note: its a quirk of readString but ParseBracketedParameters won't work with the SerialBuffer reliably
-	//need to fix this in ParseBracketedParameters itself. DONE.
-
 	//need a temporary virtualservo object to parse new values into
-	VIRTUALSERVO vsParse;
+//	VIRTUALSERVO vsParse;
 	uint8_t i = 0;
 	//remove any trailling cr lf characters
 	for (i == 0;i < sizeof(SerialBuffer);i++) {
@@ -711,7 +758,6 @@ void checkSerial(void) {
 		if (SerialBuffer[i] == '\r') { SerialBuffer[i] = '\0'; }
 	}
 	i = 0;
-
 
 	char* pch;
 
@@ -759,49 +805,7 @@ void checkSerial(void) {
 			}
 	}
 
-	if (SerialBuffer[0] == 'B') {
-		//BE or BX enables/disables I2C communication to PCA modules
-		//B0 B1 B2 selects servo banks, with B1+ as PCA
-		//B? gives current bank.
-
-		switch (SerialBuffer[1]){
-		case '\0': //respond to B? or B on its own
-		case '\r':
-		case '\n':
-		case '?':
-			if (bootController.hasPCA9685modules) {
-				Serial.printf("Bank %d active\n", bankSelect);
-			}
-			else {
-				Serial.println(F("I2C not active, no PCA modules"));
-			}
-			prompt();
-			break;
-		case 'E':
-			Serial.println(F("I2C activated. Now reboot."));
-			bootController.hasPCA9685modules = true;
-			bootController.isDirty = true;
-			break;
-		case 'X':
-			Serial.println(F("I2C deactivated. Now reboot."));
-			bootController.hasPCA9685modules = false;
-			bootController.isDirty = true;
-			break;
-		case '0':
-		case '1':
-		case '2':
-			//subtract 0x30
-			bankSelect = SerialBuffer[1] - 0x30;
-			prompt(true);
-			break;
-		
-		}
-		eePutSettings();
-	}
-
-
-
-
+	
 		if (SerialBuffer[0] == 'P') {
 			//set tcp port
 			uint16_t port = strtol(SerialBuffer + 1,NULL,10);
@@ -820,35 +824,20 @@ void checkSerial(void) {
 			//replaceAll(s, "\n", "<br/>\n");  //can replace cr with <br/>
 			Serial.println(s.c_str());
 
-			prompt();
 			Serial.printf("PCA min %d\n", bootController.PCAservoMin);
 			Serial.printf("PCA max %d\n", bootController.PCAservoMax);
 
 		}
 
+		if (SerialBuffer[0] == 'D') {
+			nsACCweb::discoverMyDCC();
+		}
+
 		if (SerialBuffer[0] == 'J') {
-			nsACCweb::discoverMyLaptop();
+			nsACCweb::discoverMyJRMI();
 		}
 
-		if (SerialBuffer[0] == 'K') {
-			nsACCweb::discoverMyLaptopAlt();
-		}
-
-
-		if (SerialBuffer[0] == 'G') {
-		//set mDNS name
-			i = 0;
-			char buffer[20];  //full of nulls
-			while (SerialBuffer[++i] == ' ') {}; //ignore leading spaces
-			strncpy(buffer, SerialBuffer + i, sizeof(bootController.MDNS));
-			memset(bootController.MDNS, '\0', sizeof(bootController.MDNS));
-			strncpy(bootController.MDNS, buffer, sizeof(bootController.MDNS));
-			Serial.printf("mDNS name set to %s\n", bootController.MDNS);
-			Serial.println(F("Now you must REBOOT\n\n"));
-			bootController.isDirty = true;
-			eePutSettings();
-		}
-
+			
 
 		if (SerialBuffer[0] == 'S') {
 			//set Station SSID
@@ -890,19 +879,11 @@ void checkSerial(void) {
 			Serial.println(F("W=set SSID pwd"));
 			Serial.println(F("T=set TCP server IP"));
 			Serial.println(F("P=set TCP server port"));
-			Serial.println(F("G=set mDNS name"));
 			Serial.println(F("M=LocoNet mode"));
 			Serial.println(F("V=toggle verbose"));
 			Serial.println(F("X=dump WIFI params\n"));
-			Serial.println(F("s=setup servo"));
-			Serial.println(F("a=setup aspect"));
-			Serial.println(F("A=setup MAS aspect"));
-			Serial.println(F("k=setup a sensor"));
-			Serial.println(F("x=dump servo params"));
-			Serial.println(F("p=command a pin"));
-			Serial.println(F("r=set servo rate"));
-			Serial.println(F("d or D=emulate DCC command"));
-			prompt();
+			Serial.println(F("all turnouts, signals and sensors are programmed through the web interface"));
+			
 		}
 
 		if (SerialBuffer[0] == 'R') {
@@ -948,7 +929,7 @@ void checkSerial(void) {
 				Serial.println(F("Now you must REBOOT\n\n"));
 				eePutSettings();
 			}
-			prompt();
+			
 		}
 
 
@@ -965,604 +946,6 @@ void checkSerial(void) {
 
 		//+++ SERVO SIGNAL AND SENSOR RELATED commands +++
 
-		//ASPECT set-up command. Usage: a pin,addr,invert,[ignorePower]
-		//ignorePower is default true and will ignore dcc power off commands
-		if (SerialBuffer[0] == 'a') {
-			bool resolved = true;
-			//detokenize
-			i = 0;
-			pch = strtok(SerialBuffer, " ,");
-
-			while (pch != NULL) {
-				switch (i++) {
-				case 1:
-					vsParse.pin = strtol(pch, NULL, 10);
-					resolved = validatePin(vsParse.pin);
-					break;
-				case 2:
-					vsParse.address = strtol(pch, NULL, 10);
-					//if out of range 1-2048 then throw an error
-					resolved = validateAddress(vsParse.address);
-					break;
-
-				case 3:
-					vsParse.invert = strtol(pch, NULL, 10) == 0 ? false : true;
-					vsParse.ignorePowerParameter = true;  //default
-					break;
-
-				case 4:
-					vsParse.ignorePowerParameter = strtol(pch, NULL, 10) == 0 ? false : true;
-					break;
-				}
-
-				pch = strtok(NULL, " ,");
-				if (!resolved) break;
-			}
-
-			//bank 0 virtual pin 9 can only be a sensor
-			if ((bankSelect == 0) && (vsParse.pin == 9)) resolved = false;
-
-			if (((i == 4) || (i == 5)) && resolved) {
-				vsParse.deviceType = DEVICE_ASPECT;
-				vsParse.state = ASPECT_CLOSED;
-				vsParse.ignorePowerParameter = true;
-				vsParse.continuous = false;  //default setting
-				vsParse.rate = 0;
-
-				// A lambda expression acts as a local function within a function
-				// [] allows local scope variables to be passed in, default is read only by value
-				auto localHelper = [vsParse](VIRTUALSERVO &vs) {
-					if (vs.pin != vsParse.pin) return;
-					vs = vsParse;  //copy over from vsParse
-					memset(vs.aspectParameters, MAS_EMPTY_VAL, 4 * ASPECT_PARAMETER_SIZE * sizeof(int8_t));
-					vs.bank = bankSelect;
-					bankSelect == 0? ESPservoAttach(vs.pin, false):PCAservoWrite(&vs, bankSelect, true);
-					bootController.isDirty = true;
-					return;
-				};
-
-				switch (bankSelect)
-				{
-				case 0:
-					//match to a pin member of servoslot and copy it over  
-					for (auto& vs : virtualservoCollection) {localHelper(vs);}
-					break;
-
-				case 1:
-					for (auto& vs : virtualservoCollectionBank1) {localHelper(vs);}
-					break;
-
-				case 2:
-					for (auto& vs : virtualservoCollectionBank2) { localHelper(vs); }
-					break;
-				}
-
-				prompt(true);
-				eePutSettings();
-			}
-			else {
-				Serial.println(F("bad command. usage a pin,addr,invert,[ignorePower]"));
-				prompt();
-			}
-		}
-
-		//SERVO set-up command. Usage: s pin, addr, swing, invert, [continuous]
-		if (SerialBuffer[0] == 's') {
-			//default settings
-			vsParse.deviceType = DEVICE_SERVO;
-			vsParse.ignorePowerParameter = true;
-			vsParse.continuous = false; 
-			vsParse.bank = bankSelect;
-			vsParse.position = 90;
-			vsParse.rate = 0;
-			vsParse.state = SERVO_TO_CLOSED;
-
-			//detokenize
-			bool resolved = true;
-			i = 0;
-			pch = strtok(SerialBuffer, " ,");
-			
-			while (pch != NULL) {
-				switch (i++) {
-				case 1:
-					vsParse.pin = strtol(pch, NULL, 10);
-					resolved = validatePin(vsParse.pin);
-					break;
-				case 2:
-					vsParse.address = strtol(pch, NULL, 10);
-					resolved = validateAddress(vsParse.address);
-					break;
-				case 3:
-					vsParse.swing = strtol(pch, NULL, 10);
-					if (vsParse.swing > 90) {
-						resolved = false;
-						Serial.println("bad swing range");
-					}
-					break;
-				case 4:
-					vsParse.invert = strtol(pch, NULL, 10) == 0 ? false : true;
-					break;
-				case 5:
-					//this param is optional
-					vsParse.continuous = strtol(pch, NULL, 10) == 0 ? false : true;
-					break;
-				}
-				//zero is the s char
-
-				pch = strtok(NULL, " ,");
-				if (!resolved) break;
-			}
-
-			//special case for bank 0 pin 9 which can only be a sensor
-			if ((bankSelect == 0) && (vsParse.pin == 9)) resolved = false;
-
-			if (resolved && ((i == 6) || (i == 5))) {
-				//[continuous] is optional, accept 5 || 6
-			//match to a pin member of virtualservoCollection and copy it over
-				auto localHelper = [vsParse](VIRTUALSERVO& vs) {
-					if (vs.pin != vsParse.pin) return;
-					vs = vsParse;
-					memset(vs.aspectParameters, MAS_EMPTY_VAL, 4 * ASPECT_PARAMETER_SIZE * sizeof(int8_t));
-					bootController.isDirty = true;
-					return;
-				};
-
-				//2026-05-25 need to match to bank1 and 2 also
-				switch (bankSelect)
-				{
-				case 0:
-					//match to a pin member of servoslot and copy it over  
-					for (auto& vs : virtualservoCollection) { localHelper(vs); }
-					break;
-
-				case 1:
-					for (auto& vs : virtualservoCollectionBank1) { localHelper(vs); }
-					break;
-
-				case 2:
-					for (auto& vs : virtualservoCollectionBank2) { localHelper(vs); }
-					break;
-				}
-
-				//write to EEPROM
-				prompt(true);
-				eePutSettings();
-				 
-			}
-			else
-			{
-				Serial.println("bad command. usage s pin,addr,swing,invert,[continuous]");
-				prompt();
-			}
-
-		}
-	
-	
-
-		//PIN ACTION. Usage: p pin, c|t|T|n , [power]
-		// where closed|thrown|TOGGLE|neutral
-		//power is 1|0 and only affects aspects
-		if (SerialBuffer[0] == 'p') {
-			//detokenize
-			i = 0;
-			pch = strtok(SerialBuffer, " ,");
-			int pin = -1;
-			bool resolved = true;
-			char commandedState = 'T';
-			bool power = true;
-
-			while (pch != NULL) {
-				switch (i++) {
-				case 1:
-					//pin
-					pin = strtol(pch, NULL, 10);
-					resolved = validatePin(pin);
-					break;
-				case 2:
-					commandedState = pch[0];
-					switch (commandedState) {
-					case 'c':
-					case 't':
-					case 'T':
-					case 'n':
-						break;
-					default:
-						resolved = false;
-					}
-					break;
-				case 3:
-					//optional [power] param for signal aspects
-					power = pch[0] == '1' ? true : false;
-				}
-
-				pch = strtok(NULL, " ,");
-				if (!resolved) break;
-
-			}
-
-			if (resolved && ((i == 3) || (i == 4))) {
-				
-				//A lambda function acts as a local function within a function
-				//[] allows local scope vars to be passed in, default is by val readonly
-				//return true if pin matched and compatible device type
-				auto localHelper = [commandedState, pin, power](VIRTUALSERVO& vs) {
-					//execute command.  Iterate all servos and execute on all matching addresses
-					//the command only operates on DEVICE_SERVO and DEVICE_ASPECT
-					//will return the device type, which we can test later
-					if (vs.pin!= pin) return false;
-					if ((vs.deviceType != DEVICE_SERVO) && (vs.deviceType != DEVICE_ASPECT)) return false;
-
-					switch (commandedState) {
-					case 't':
-						vs.state = vs.deviceType == DEVICE_SERVO ? SERVO_TO_THROWN : ASPECT_THROWN;
-						break;
-					case 'n':
-						vs.state = vs.deviceType == DEVICE_SERVO ? SERVO_NEUTRAL : ASPECT_CLOSED;
-						break;
-					case 'T':
-						if (vs.deviceType == DEVICE_SERVO) {
-							vs.state = (vs.state == SERVO_CLOSED) ? SERVO_TO_THROWN : SERVO_TO_CLOSED;
-						}
-						else {
-							vs.state = (vs.state == ASPECT_THROWN) ? ASPECT_CLOSED : ASPECT_THROWN;
-						}
-						break;
-					default: //also covers closed
-						vs.state = vs.deviceType == DEVICE_SERVO ? SERVO_TO_CLOSED : ASPECT_CLOSED;
-					}
-					vs.power = power;
-					return true;
-					};
-
-				bool ret=false;
-
-				//call helper function for the active bank
-				//problem is that ret gets overwritten and will be the last processed vs, not the one that matched...hmm.
-
-				switch (bankSelect)
-				{
-				case 0:
-					//match to a pin member of servoslot and copy it over  
-					for (auto& vs : virtualservoCollection) {ret |= localHelper(vs); }
-					break;
-
-				case 1:
-					for (auto& vs : virtualservoCollectionBank1) {ret |= localHelper(vs); }
-					break;
-
-				case 2:
-					for (auto& vs : virtualservoCollectionBank2) {ret |= localHelper(vs); }
-					break;
-				}
-
-				if (ret) {
-					prompt(true);
-				}
-				else {
-					Serial.println(F("Cannot use p command on MAS aspect or a sensor"));
-				}
-
-			}
-			else
-			{
-				Serial.println("bad command. usage p pin,t|c|n|T,[power]");
-				prompt();
-			}
-
-		}
-
-
-
-		//EMULATE a dcc command.  This will affect all servos/aspects at a given dcc address
-		//this code block can support T=toggle and n=neutral, which are not themselves a DCC command
-		//usage: d addr,t|n|T|c|,[power] 
-
-		//To do 2026-05-30 this command now needs to search all 3 banks.
-		if (SerialBuffer[0] == 'd') {
-			bool power;
-			int address = -1;
-			bool resolved = true;
-			char commandedState = 'T';
-			i = 0;
-			pch = strtok(SerialBuffer, " ,");
-
-			//refactor. current code iterates vsCollection twice. if we instead pull params into variables
-			//and iterate all banks once
-
-
-			while (pch != NULL) {
-				switch (i++) {
-				case 1:
-					//resolve address
-					address = strtol(pch, NULL, 10);
-					resolved = validateAddress(address);
-					break;
-
-				case 2:
-					switch (pch[0]) {
-					case 't':
-					case 'n':
-					case 'T':
-						commandedState = pch[0];
-						break;
-					default:
-						commandedState = 'c';
-					}
-					break;
-
-				case 3:
-					power = pch[0] == '1' ? true : false;
-					break;
-					
-				}
-				pch = strtok(NULL, " ,");
-				if (!resolved) break;
-			}
-
-			if (resolved && ((i == 3) || (i == 4))) {
-				
-				//A lambda function acts as a local function within a function
-				//[] allows local scope vars to be passed in, default is by val readonly
-				auto localHelper = [commandedState,address,power](VIRTUALSERVO& vs) {
-					//execute command.  Iterate all servos and execute on all matching addresses
-					//the command only operates on DEVICE_SERVO and DEVICE_ASPECT
-					if (vs.address != address) return;
-					if ((vs.deviceType != DEVICE_SERVO) && (vs.deviceType != DEVICE_ASPECT)) return;
-
-					switch (commandedState) {
-					case 't':
-						vs.state = vs.deviceType == DEVICE_SERVO ? SERVO_TO_THROWN : ASPECT_THROWN;
-						break;
-					case 'n':
-						vs.state = vs.deviceType == DEVICE_SERVO ? SERVO_NEUTRAL : ASPECT_CLOSED;
-						break;
-					case 'T':
-						if (vs.deviceType == DEVICE_SERVO) {
-							vs.state = (vs.state == SERVO_CLOSED) ? SERVO_TO_THROWN : SERVO_TO_CLOSED;
-						}
-						else {
-							vs.state = (vs.state == ASPECT_THROWN) ? ASPECT_CLOSED : ASPECT_THROWN;
-						}
-						break;
-					default: //also covers closed
-						vs.state = vs.deviceType == DEVICE_SERVO ? SERVO_TO_CLOSED : ASPECT_CLOSED;
-					}
-					vs.power = power;
-					return;
-				};
-
-
-				
-				switch (bankSelect)
-				{
-				case 0:
-					//match to a pin member of servoslot and copy it over  
-					for (auto& vs : virtualservoCollection) {localHelper(vs);}
-					break;
-
-				case 1:
-					for (auto& vs : virtualservoCollectionBank1) {localHelper(vs);}
-					break;
-
-				case 2:
-					for (auto& vs : virtualservoCollectionBank2) { localHelper(vs); }
-					break;
-				}
-				
-
-			prompt(true);
-			}
-			
-			else
-			{
-				Serial.println("bad command. usage d address,t|c|T|n,[power]");
-				prompt();
-			}
-
-		}
-
-		//EMULATE a dcc command for Multi Aspect Signal.  This will affect all MAS at a given dcc address
-		//usage: D addr,state
-		//To do 2026-05-30 this command now needs to search all 3 banks.
-
-		if (SerialBuffer[0] == 'D') {
-			int address = -1;
-			bool resolved = true;
-			uint8_t commandedState = 0;
-			i = 0;
-			pch = strtok(SerialBuffer, " ,");
-			
-			while (pch != NULL) {
-				switch (i++) {
-				case 1:
-					//resolve address
-					address = strtol(pch, NULL, 10);
-					resolved = validateAddress(address);
-					break;
-				case 2:
-					//state command  
-					commandedState = strtol(pch, NULL, 10);
-					break;
-				}
-				pch = strtok(NULL, " ,");
-				if (!resolved) break;
-			}
-
-			if (resolved && (i >= 3)) {
-				//Iterate all MAS and execute on all matching addresses
-				if (verbose) Serial.printf("Mas to %d\n", commandedState);
-				//run through all 3 banks and command all DEVICE_MAS with matching DCC address
-				for (auto& vs : virtualservoCollection) {
-					if (vs.address != address) continue;
-					if (vs.deviceType != DEVICE_MAS) continue;
-					vs.MASstate = commandedState;
-					MAScommandSync = false;
-					assertMASoutput(vs,0);
-				}
-				for (auto& vs : virtualservoCollectionBank1) {
-					if (vs.address != address) continue;
-					if (vs.deviceType != DEVICE_MAS) continue;
-					vs.MASstate = commandedState;
-					MAScommandSync = false;
-					assertMASoutput(vs,1);
-				}
-				for (auto& vs : virtualservoCollectionBank2) {
-					if (vs.address != address) continue;
-					if (vs.deviceType != DEVICE_MAS) continue;
-					vs.MASstate = commandedState;
-					MAScommandSync = false;
-					assertMASoutput(vs, 2);
-				}
-				prompt(true);
-			}
-			else {
-				prompt();
-			}
-		}
-
-		//SENSOR command. sets up a sensor on a given pin, by default will be WPU a zero param is given
-		//some pins have pulldowns on the board and the WPU may not be enough to overcome these.
-		//usage k pin address wpu
-		if (SerialBuffer[0] == 'k') {
-			if (bankSelect != 0) {
-				Serial.println(F("Sensors only supported on bank 0"));
-				prompt();
-			}
-			else {
-				//this is bank 0
-				char* pch;
-				int i = 0;
-				pch = strtok(SerialBuffer, " ,");
-				int p = -1;
-				int address = -1;
-				bool resolved = true;
-				//default setting
-				vsParse.deviceType = DEVICE_SENSOR;
-				vsParse.ignorePowerParameter = true;
-				vsParse.continuous = false;
-				vsParse.position = 0;
-				//force sensor to initialse
-				vsParse.state = SERVO_BOOT;
-				
-				while (pch != NULL) {
-					switch (i++) {
-					case 1:
-						p = strtol(pch, NULL, 10);
-						resolved = validatePin(p);
-						if (!resolved) break;
-						vsParse.pin = p;
-						break;
-
-					case 2:
-						//resolve address
-						address = strtol(pch, NULL, 10);
-						resolved = validateAddress(address);
-						vsParse.address = address;
-						break;
-
-					case 3:
-						//optional WPU.  Problem, if this was set WPU there is no way to un-set it.
-						//omission of the param is ignored rather than a default removal of property
-						if (strtol(pch, NULL, 10) != 0) {
-							vsParse.deviceType = DEVICE_SENSOR_WPU;
-						}
-						else 
-						{ vsParse.deviceType = DEVICE_SENSOR; }
-						
-						//pin 9 which is AO is always non WPU
-						if (vsParse.pin==9) vsParse.deviceType = DEVICE_SENSOR;
-						break;
-					}
-
-					pch = strtok(NULL, " ,");
-					if (!resolved) break;
-				}
-
-				if (resolved && (i >= 3)) {
-					for (auto& vs : virtualservoCollection) {
-						if (vs.pin != vsParse.pin) continue;
-						//copy servoParse to vs
-						vs = vsParse;
-						memset(vs.aspectParameters, MAS_EMPTY_VAL, 4 * ASPECT_PARAMETER_SIZE * sizeof(int8_t));
-						ESPservoAttach(vs.pin, false);
-						//write to EEPROM
-						bootController.isDirty = true;
-						eePutSettings();
-						break;
-					}
-					prompt(true);
-				}
-				else
-				{
-					Serial.println("bad command. usage k pin address [wpu]");
-					prompt();
-				}
-			}
-		}
-
-		
-		//RATE command. sets a positive or negative rate on the servo swing.
-		//usage r pin rate, where rate is + or -ve integer, useful values are -10 to +10
-		//To do 2026-05-30 this command now needs to act on the activeBank.
-		if (SerialBuffer[0] == 'r') {
-			char* pch;
-			int i = 0;
-			pch = strtok(SerialBuffer, " ,");
-			int pin = -1;
-			int rate = 0;
-			bool resolved = true;
-
-			while (pch != NULL) {
-				switch (i++) {
-				case 1:
-					pin = strtol(pch, NULL, 10);
-					resolved = validatePin(pin);
-					break;
-				case 2:
-					//resolve rate
-					rate = strtol(pch, NULL, 10);
-					if (rate > 10) rate = 10;
-					if (rate < -10) rate = -10;
-					//note improperly formed numbers such as -7.7 or 'three' will resolve to zero
-					break;
-				}
-
-				pch = strtok(NULL, " ,");
-				if (!resolved) break;
-			}
-
-			if (resolved && (i == 3)) {
-
-					auto localHelper = [rate, pin](VIRTUALSERVO& vs) {
-					//the rate command only operates on DEVICE_SERVO
-					if (vs.pin != pin) return;
-					if (vs.deviceType != DEVICE_SERVO)  return;
-					vs.rate = rate;
-					vs.timeDelay = 0;
-					bootController.isDirty = true;
-					return;
-					};
-
-				switch (bankSelect) {
-				case 0:
-					for (auto& vs : virtualservoCollection) { localHelper(vs); }
-					break;
-				case 1:
-					for (auto& vs : virtualservoCollectionBank1) { localHelper(vs); }
-					break;
-				case 2:
-					for (auto& vs : virtualservoCollectionBank2) { localHelper(vs); }
-				}
-				
-				prompt(true);
-				eePutSettings();
-			}
-			else
-			{
-				Serial.println("bad command. usage r pin rate");
-				prompt();
-			}
-		}
 
 		if (SerialBuffer[0] == 'j') {
 		//DEBUG
@@ -1578,302 +961,6 @@ void checkSerial(void) {
 			Serial.printf("device %d\n", virtualservoCollectionBank1[1].deviceType);
 		}
 
-		if (SerialBuffer[0] == 'g') {
-			//PCAbank1.setPin(2, 0, false);
-			PCAbank1.setPWM(2, 0, 4096); //off
-
-		}
-		if (SerialBuffer[0] == 'h') {
-			PCAbank1.setPWM(2, 4096, 0); //on
-
-			//PCAbank1.setPin(2, 4095, false);
-
-		}
-
-
-		//DUMP all servo/aspect information for the activeBank
-		if (SerialBuffer[0] == 'x') {
-
-			//lambda expression acts as a local function within a function
-			//bankSelect has a static storage duration and will be accessible directly in the lambda, you can't put it in the capture [] list
-			auto localHelper = [](VIRTUALSERVO vs) {
-				switch (vs.deviceType) {
-				case DEVICE_SENSOR:
-				case DEVICE_SENSOR_WPU:
-					Serial.print(F("sensor  pin "));
-					Serial.print(vs.pin, DEC);
-					Serial.print(F("  address "));
-					Serial.print(vs.address, DEC);
-					if (vs.deviceType == DEVICE_SENSOR) break;
-					Serial.print(F(" WPU "));
-					break;
-
-				case DEVICE_SERVO:
-					//special case for pin 0 on bank0
-					if ((vs.pin == 0) && (bankSelect==0)) {
-						Serial.print(F("heartbeat LED pin 0"));
-						break;
-					}
-					Serial.print(F("servo  pin "));
-					Serial.print(vs.pin, DEC);
-					Serial.print(F("  address "));
-					Serial.print(vs.address, DEC);
-					Serial.print(F("  swing "));
-					Serial.print(vs.swing, DEC);
-					Serial.print(F("  invert "));
-					Serial.print(vs.invert, DEC);
-					Serial.print(F("  continuous "));
-					Serial.print(vs.continuous, DEC);
-					Serial.print(F("  rate "));
-					Serial.print(vs.rate, DEC);
-
-					//buff test
-					//char buff[50];
-					//snprintf(buff, sizeof(buff), "%d", vs.rate);
-					//std::string myString;
-					//myString.append(buff);
-					break;
-
-				case DEVICE_ASPECT:
-					Serial.print(F("aspect pin "));
-					Serial.print(vs.pin, DEC);
-					Serial.print(F("  address "));
-					Serial.print(vs.address, DEC);
-					Serial.print(F("  invert "));
-					Serial.print(vs.invert, DEC);
-					Serial.print(F("  power "));
-					if (vs.ignorePowerParameter) { Serial.print("x"); }
-					else { Serial.print(vs.power, DEC); }
-					break;
-				case DEVICE_I2C:
-					Serial.print(F("I2C pin "));
-					break;
-				case DEVICE_MAS:
-					Serial.print(F("MAS pin "));
-					Serial.print(vs.pin, DEC);
-					Serial.print(F("  address "));
-					Serial.print(vs.address, DEC);
-					Serial.print(F("  invert "));
-					Serial.print(vs.invert, DEC);
-
-					Serial.print(F("  output "));
-					switch (assertMASoutput(vs,bankSelect)) {
-					case 0:
-						Serial.print("0 ");
-						break;
-					case 1:
-						Serial.print("1 ");
-						break;
-
-					default:
-						Serial.print("tristate ");
-					}
-
-					//now dump param arrays
-					bool noSpace = true;
-					for (uint8_t a = 0;a < 32;a++) {
-						if (a == 0) {
-							Serial.print(" hi[");
-							noSpace = true;
-						}
-						if (a == ASPECT_PARAMETER_SIZE - 1) {
-							Serial.print("] lo[");
-							noSpace = true;
-						}
-						if (a == (2 * ASPECT_PARAMETER_SIZE) - 1) {
-							Serial.print("] hi-flash[");
-							noSpace = true;
-						}
-						if (a == (3 * ASPECT_PARAMETER_SIZE) - 1) {
-							Serial.print("] lo-flash[");
-							noSpace = true;
-						}
-
-						if (vs.aspectParameters[a] == MAS_EMPTY_VAL) continue;
-						if (!noSpace) Serial.print(" ");
-						Serial.print(vs.aspectParameters[a], DEC);
-						noSpace = false;
-					}
-					Serial.print("]");
-					break;
-				
-				}//end switch
-
-
-				
-					//dump output state
-					switch (vs.state) {
-					case SENSOR_HIGH:
-						Serial.print(F(" hi" ));
-						break;
-					case SENSOR_LOW:
-						Serial.print(F(" lo "));
-						break;
-					case ASPECT_MULTIPLE:
-						Serial.print(F(" state "));
-						Serial.print(vs.MASstate, DEC);
-						break;
-					case ASPECT_THROWN:
-					case SERVO_THROWN:
-					case SERVO_TO_THROWN:
-						Serial.print(F(" thrown"));
-						break;
-					default:
-						Serial.print(F(" closed"));
-						break;
-					}
-				
-					//DEBUG state attach status
-					//if (ESPservoIsAttached(vs.pin)) {
-						//Serial.print(" AT ");
-					//}else{ Serial.print(" U "); }
-
-				Serial.print("\n");
-				return;
-			};//end local helper
-			
-			switch (bankSelect) {
-			case 0:
-				for (auto& vs : virtualservoCollection) { localHelper(vs); }
-				break;
-			case 1:
-				for (auto& vs : virtualservoCollectionBank1) { localHelper(vs); }
-				break;
-			case 2:
-				for (auto& vs : virtualservoCollectionBank2) { localHelper(vs); }
-				break;
-			}
-
-			prompt();
-
-		}
-
-
-		//Advanced aspect signalling.  A pin addr invert [hi array] [low array] [hi flash array] [low flash array]
-		if (SerialBuffer[0] == 'A') {
-			//make use of vsParse to hold params as we verify them
-			vsParse.pin = -1;
-			vsParse.address = -1;
-			char* pch;
-			i = 0;   //i is a state engine, its not auto incremented in the switch statement because there's a sub-state engine in case 4,5,6,7
-			pch = strtok(SerialBuffer, " ,");
-			bool resolved = true;
-			uint8_t bufOffset = 0;
-			//default is all output drivers are tri-state, await first dcc command
-			vsParse.deviceType = DEVICE_MAS;
-			vsParse.state = ASPECT_MULTIPLE;
-			vsParse.power = false;  
-			vsParse.ignorePowerParameter = true;
-			vsParse.invert=false;
-			vsParse.MASstate = 127; //default
-
-
-			while (pch != NULL) {
-				switch (i) {
-				case 0:
-					//ignore A character at start of command
-					i++;
-					bufOffset = 0;
-					break;
-
-				case 1:
-					i++;
-					vsParse.pin = strtol(pch, NULL, 10);
-					resolved = validatePin(vsParse.pin);
-					break;
-
-				case 2:
-					//resolve address
-					i++;
-					vsParse.address = strtol(pch, NULL, 10);
-					resolved = resolved && validateAddress(vsParse.address);
-					break;
-
-				case 3:
-					vsParse.invert = strtol(pch, NULL, 10) == 0 ? false : true;
-					i++;
-					break;
-
-				case 4:
-				case 5:
-				case 6:
-				case 7:
-					//expect 4 sets of [bracketed params]
-				{//scope A
-				//we keep looking at tokens until we find a [ start then we import to ] and declare end (2).
-					switch (parseBracketedParameters(pch, vsParse.aspectParameters + bufOffset))
-					{
-					case 2:
-						bufOffset += ASPECT_PARAMETER_SIZE;
-						i++;
-						break;
-
-					case 4:
-						//parser error in bracketed params
-						resolved = false;
-						break;
-					default:
-						break;
-					}
-
-				}//end scope A
-				break;
-
-				case 8://optional flash rate param
-					i++;
-					break;
-				}//switch
-
-
-				pch = strtok(NULL, " ,");
-				if (!resolved) 	break;
-
-			}//while
-
-			if (i < 8) resolved = false;
-
-			//bank0 pin9 can only be a sensor
-			if ((bankSelect == 0) && (vsParse.pin == 9)) resolved = false;
-
-			//next we expect [a b c] where a b c can be [] through to 8 sets of digits
-			if (resolved) {
-				//all params were captured into vsParse
-
-				auto localHelper = [vsParse](VIRTUALSERVO& vs) {
-					if (vs.pin != vsParse.pin) return;
-					vs = vsParse;
-					memcpy(vs.aspectParameters, vsParse.aspectParameters, 4 * ASPECT_PARAMETER_SIZE * sizeof(int8_t));
-					//bank0 will attach, banks1+2 will assertMASoutput
-					bankSelect == 0 ? ESPservoAttach(vs.pin, false) : (void) assertMASoutput(vs, bankSelect);
-					bootController.isDirty = true;
-					return;
-					};
-
-				switch (bankSelect) {
-				case 0:
-					for (auto& vs : virtualservoCollection) { localHelper(vs); }
-					break;
-				case 1:
-					for (auto& vs : virtualservoCollectionBank1) { localHelper(vs); }
-					break;
-				case 2:
-					for (auto& vs : virtualservoCollectionBank2) { localHelper(vs); }
-					break;
-				}
-
-				eePutSettings();
-				prompt(true);
-			}
-			else {
-				Serial.println(F("Error parsing command. Usage A pin addr invert [hi] [lo] [hi-flash] [low-flash]"));
-				prompt();
-			}
-
-		}
-
-
-
-
 
 }  //end checkSerial()
 
@@ -1884,181 +971,9 @@ void checkSerial(void) {
 
 #pragma region ".... SERVOS SIGNALS AND SENSORS ....."
 
-//helper functions
-	/// <summary>
-	/// validates a given pin is valid on this device
-	/// </summary>
-	/// <param name="p">pin number</param>
-	/// <returns>true if valid</returns>
-bool validatePin(int p) {
-	if (bankSelect == 0) {
-		if ((p < 0) || (p >= 10)) {
-			//valid pins are 0-9, pin 9 is virtual on bank 0
-			Serial.printf("bad pin %d\n", p);
-			return false;
-		}
-	}
-	else {
-		//PCA banks 1 and 2 have 16 outputs
-		if ((p < 0) || (p > 16)){
-			Serial.printf("bad pin %d\n", p);
-			return false;
-		}
-	}
-	return true;
-}
-
-/// <summary>
-/// validates if a DCC accessory address is in the range 1 to 2048
-/// </summary>
-/// <param name="address">DCC address</param>
-/// <returns>true if valid</returns>
-bool validateAddress(int address) {
-	//valid DCC addresses are in the range 1 to 2048
-	if ((address < 1) || (address > 2048)) {
-		Serial.println("bad address");
-		return false;
-	}
-	return true;
-}
-
-
-/*
-/// <summary>
-/// test if the vs object is a Multiple Aspect Signal device
-/// </summary>
-/// <param name="vs">target vs</param>
-/// <returns>true if a MAS device</returns>
-bool isMASdevice(VIRTUALSERVO vs) {
-	//Note; could make this a member function of VIRTUALSERVO - but it will increase struct size by a pointer var.
-	//if all aspectParameter arrays are full of MAS_EMPTY_VAL then the device is not a MAS device
-	for (int a = 0;a < ASPECT_PARAMETER_SIZE * 4; a++) {
-		if (vs.aspectParameters[a] != MAS_EMPTY_VAL) return true;
-	}
-	return false;
-}
-*/
-
-
-/// <summary>
-/// call from a strtok loop, repeatedly passing in tokens. It will parse looking for [aa bb cc]
-/// max of 8 parameters, min no params.  params must be enclosed in square brackets.
-/// params values can be 0-254.  255 is a reserved value.
-/// </summary>
-/// <param name="token">null terminated char string</param>
-/// <param name="result">array to receive the numeric parameters recovered</param>
-/// <returns>2 when the entire set of max 8 tokens is parsed.  non-values are represented as 255 </returns>
-uint8_t parseBracketedParameters(char* token, uint8_t* result) {
-	//known bug: you can pass in params values >254 or negative and they will be stored/truncated into the parameter arrays with
-	//unpredictable outcomes.  They are not validated here.
-
-	//bug fix, run through token and replace any cr/lf null.  Serial.readString will capture a cr or lf as its last character
-	//and this causes the parser to fail on an otherwise valid string.
-	for (int j = strlen(token) - 1;j > 0;j--) {
-		if (token[j] == '\n') token[j] = '\0';
-		if (token[j] == '\r') token[j] = '\0';
-	}
-
-	static int8_t arr[ASPECT_PARAMETER_SIZE];
-	static uint8_t c = 0;
-	static uint8_t parserState = 0;
-	char* endptr;
-	/*0 not in block
-	1 in block
-	2 block ended, valid result
-	4 format error
-	if you call again for state other than 1, it will revert to case 0
-	*/
-
-	//self reset
-	if (parserState != 1) parserState = 0;
-	bool foundStart = token[0] == '[' ? true : false;
-	bool foundEnd = token[strlen(token) - 1] == ']' ? true : false;
-
-
-	switch (parserState) {
-	case 0:  //not in a [] block
-		if (!foundStart) break;
-		parserState = 1;
-		//fill arr[] with MAS_EMPTY_VAL
-		for (c = 0;c < 8;c++) {
-			arr[c] = MAS_EMPTY_VAL;
-		}
-		c = 0;
-
-		//[] is a special case
-		if ((strlen(token) == 2) && foundEnd) {
-			parserState = 2;
-			break;
-		}
-
-		arr[c++] = strtol(++token, &endptr, 10);
-
-		//if the conversion worked and used entire string, *endptr==NULL
-	//more useful if endptr==p then nothing was converted
-		if (endptr == token) {
-			parserState = 4;  //declare fail
-			break;
-		}
-
-		if ((*endptr != '\0') && (*endptr != ']')) {
-			parserState = 4;  //declare fail
-			break;
-		}
-
-		//its possible this is [x]
-		if (foundEnd) {
-			parserState = 2;
-		}
-		//note that ]] results in no start found and [[ results in 1
-		break;
 
 
 
-	case 1:  //in a [] block
-		if (foundStart) {
-			//re start is an error
-			parserState = 4;
-			break;
-		}
-
-		arr[c++] = strtol(token, &endptr, 10);
-		if (endptr == token) {
-			parserState = 4;  //FAIL
-			break;
-		}
-
-		if ((*endptr != '\0') && (*endptr != ']')) {
-			parserState = 4;  //FAIL
-			break;
-		}
-
-
-		if (c > ASPECT_PARAMETER_SIZE) {
-			//too many params
-			parserState = 4;
-			break;
-		}
-
-		if (foundEnd) {
-			parserState = 2;
-		}
-		break;
-
-	}
-
-	if (parserState == 2) {
-		//copy static array to result.  If state=fail, result is left untouched
-		//WARNING: Array Decay: When an array is passed as an argument to a function, it decays into a pointer to its first element.
-		//this means sizeof tests can yeild unpredctable behaviour.  The safer approach is to use ASPECT_PARAMETER_SIZE
-
-		for (int a = 0;a < ASPECT_PARAMETER_SIZE; a++) {
-			result[a] = arr[a];
-		}
-	}
-
-	return parserState;
-};
 
 
 /// <summary>
@@ -2262,44 +1177,6 @@ int8_t nsESPaccessory::getSensorState(int16_t addr) {
 
 const int EEOFFSET = 192;
 
-/*
-/// <summary>
-/// If booting a new system, set virtual servos to their default settings
-/// </summary>
-/// <param name="vsc">virtual servo collection</param>
-/// <param name="pinCount">total pins</param>
-/// <param name="isPCAbank">true if a PCA bank</param>
-void setVirtualServoDefaults(VIRTUALSERVO vsc[], uint8_t pinCount, bool isPCAbank) {
-	//cpp arrays decay to a pointer to the first element and size is lost
-	//cannot use auto, we just have to iterate array
-	static uint8_t totalPins;
-
-	for (uint8_t p = 0;p < pinCount;p++) {
-		totalPins++;
-		auto& vs = vsc[p];
-		//initialise the pin assignments move all servos and aspects to closed position
-		vs.pin = p;
-		vs.invert = 0;
-		vs.position = 90;
-		vs.swing = 25;
-		vs.continuous = 0;
-		vs.state = SERVO_BOOT;
-		vs.power = false;
-		vs.ignorePowerParameter = true;
-		vs.deviceType = DEVICE_SERVO;
-		//2026-07-27 special case for virtual pin 9 of the ESP servo array, set this as a sensor
-		if ((!isPCAbank) && (p==9)) {
-			vs.deviceType = DEVICE_SENSOR;
-		}
-		vs.rate = 0;
-		memset(vs.aspectParameters, MAS_EMPTY_VAL, 4 * ASPECT_PARAMETER_SIZE * sizeof(int8_t));
-	}
-
-	//debug
-	//Serial.printf("total pins %d\n", totalPins);
-}
-*/
-
 
 /// <summary>
 /// set virtual server bank defaults
@@ -2397,105 +1274,6 @@ void nsESPaccessory::bootVirtualServo(void) {
 
 
 
-
-/*
-/// <summary>
-/// boot a virtual servo on power up from its programmed settings
-/// </summary>
-/// <param name="vsc">virtual servo collection</param>
-/// <param name="pinCount">total pins</param>
-/// <param name="isPCAbank">true if a PCA bank</param>
-void bootVirtualServo(VIRTUALSERVO vsc[], uint8_t pinCount, bool isPCAbank) {
-	for (uint8_t p = 0;p < pinCount;p++) {
-		auto& vs=vsc[p];  //we need to modify vsc, not modify a copy of the element!
-		vs.pin = p;
-		vs.state = SERVO_BOOT;
-		vs.timeDelay = 0;
-		vs.MASstate = 127;
-		//vs.position = 90;  //neutral
-		//minimum useful swing is 5 degrees
-		if ((vs.swing < 5) || (vs.swing > 90)) vs.swing = 5;
-
-		//calculate closed posn (we may be inverted) then back off 5 degrees and set that as posn
-		if (vs.invert) {
-			//max position
-			vs.position = 90 + vs.swing - 5;
-		}
-		else {
-			//min position, normal for closed
-			vs.position = 90 - vs.swing + 5;
-		}
-
-		//2026-02-13 for some reason, address data is corrupt when reading back pin 3 parameters.
-		//try masking out irrelevant bits.  FFF allows 2048d, whereas 7FF allows upto 2047d
-		//vs.address &= 0xFFF;
-			
-
-		if (!bootController.hasPCA9685modules) continue;
-		if (isPCAbank) continue; 
-		if (p > 0) continue;
-		//initialise Wire on bank0, pins 0 (SCL) and 1 (SDA)
-		//nah, use D4 and D5.   D0 is an RTC pin and does not work with Wire.
-		Wire.begin(NodeMCUmap[4], NodeMCUmap[5]);  //sda,scl
-		Wire.setClock(400000);
-		vsc[4].deviceType = DEVICE_I2C;
-		vsc[5].deviceType = DEVICE_I2C;
-
-		//I2C device scan
-		byte error, address;
-		int nDevices;
-
-		Serial.println(F("I2C scanning..."));
-		nDevices = 0;
-		for (address = 1; address < 127; ++address)
-		{
-			// The i2c_scanner uses the return value of Write.endTransmisstion
-			// to confirm an device is at the address
-			Wire.beginTransmission(address);
-			error = Wire.endTransmission();
-
-			if (error == 0)
-			{
-				Serial.print("I2C device found at address 0x");
-				if (address < 16)
-					Serial.print("0");
-				Serial.print(address, HEX);
-				Serial.println(" !");
-				++nDevices;
-			}
-			else if (error == 4)
-			{
-				Serial.print(F("Unknown error at address 0x"));
-				if (address < 16)
-					Serial.print("0");
-				Serial.println(address, HEX);
-			}
-		}
-
-		if (nDevices == 0) {
-			Serial.println(F("No I2C devices found\n"));
-			//disable any calls to the PCA modules because the PCA library will cause a hang and a WDT crash
-			bootController.hasPCA9685modules = false;
-		}
-		else {
-			if (bootController.hasPCA9685modules) {
-				//IMPORTANT: Wire must be started before calling pwm.begin, and if no PCA devices are present
-				//the PWM libary will cause a WDT timeout
-				PCAbank1.begin();
-				PCAbank1.setPWMFreq(50);
-				delay(10);
-				PCAbank2.begin();
-				PCAbank2.setPWMFreq(50);
-				Serial.println(F("boot PCA modules"));
-			}
-		}
-		//there's no means to check a device is a PCA device as these do not have ID codes
-	}
-}
-*/
-
-
-
 /// <summary>
 /// restores settings from EEPROM. If the software version has changed, we overwrite the eeprom with defaults
 /// max EEPROM we can use is 4096
@@ -2514,12 +1292,7 @@ void eeGetSettings(void) {
 		EEPROM.put(0, defaultController);
 		//eeAddr += sizeof(defaultController);
 		eeAddr = EEOFFSET; //bug fix
-		
-		//set defaults for all virtual servo groups
-		//setVirtualServoDefaults(virtualservoCollection, 10, false);
-		//setVirtualServoDefaults(virtualservoCollectionBank1, 16, true);
-		//setVirtualServoDefaults(virtualservoCollectionBank2, 16, true);
-
+				
 		setVirtualServoDefaults();
 
 		/*write back default values*/
@@ -2547,16 +1320,7 @@ void eeGetSettings(void) {
 		
 		Serial.print(F("EEPROM="));
 		Serial.println(eeAddr, DEC);
-		bankSelect = 0;  //select bank 0 on startup
-
-		//2026-10-12 intial servo states and positions are handled in bootVirtualServo()
-		
-		//initialise the pin assignments move all servos and aspects to closed position
-		//bootVirtualServo(virtualservoCollection, 10,false);
-		//bootVirtualServo(virtualservoCollectionBank1, 16, true);
-		//bootVirtualServo(virtualservoCollectionBank2, 16, true);
 			
-
 		Serial.print(F("\nsofware version "));
 		Serial.println(bootController.softwareVersion, DEC);
 		if (factory) Serial.println(F("factory reset"));
@@ -2592,21 +1356,6 @@ void  nsESPaccessory::eePutSettings(void) {
 	bootController.isDirty = false;
 }
 
-/*
-static void watchdogFail(void) {
-	Serial.println(F("watchdog TIMEOUT\n"));
-	delayMicroseconds(1000);
-	//called if there is a wdt timeout, will invoke a reboot
-	if (bootController.relayMode[1] == '1') {
-		//WDT timeout, reset the unit
-		ESP.restart();
-	}
-
-	//the wdt is disabled, so disarm the timer
-	//to renable it a reboot is required
-	os_timer_disarm(&watchdogTimer);
-}
-*/
 
 #pragma endregion
 
@@ -2621,493 +1370,6 @@ bool nsESPaccessory::isLoconetHost(void) {
 }
 
 
-
-/// <summary>
-/// PROCESS SERVO POSITIONS AND SIGNAL ASPECTS.  Call every 15mS from a timer.
-/// </summary>
-void processServoOLD(void) {
-	static VIRTUALSERVO* vsBoot = nullptr;
-	static uint8_t bootTimer = 0;
-	static uint8_t tick;
-		
-#ifdef SYNC_PULSE
-	digitalWrite(NodeMCUmap[8], HIGH);
-#endif
-	
-	if (tick++ > 33) {
-		//0.5sec counter used to toggle MAS leds and also sync to the edge
-		tick = 0;
-		MAScommandSync = true;
-		MASledState = !MASledState;
-	}
-
-
-	
-
-	//in normal non-invert mode, minPosition is turnout closed, and maxPosition is turnout thrown
-	//for signal aspects, we move from ASPECT_CLOSED or ASPECT_THROWN straight to the antiphase, and we heed the .power parameter
-
-	for (auto& vs : virtualservoCollection) {
-
-#ifdef  SYNC_PULSE
-		if (vs.pin == 7) continue;
-#else
-		if (vs.pin >= 10) continue;  //ignore invalid pins
-#endif 
-		
-
-		uint8_t maxPosition = vs.swing + 90;
-		uint8_t minPosition = 90 - vs.swing;
-		uint8_t gpioPin = NodeMCUmap[vs.pin];
-
-		//Servo rotation rates. +ve rate values will speed up movement by increasing the movement increment above 1
-		uint8_t increment = vs.rate > 0 ? vs.rate : 1;
-		//.timeDelay is used for -ve rate values
-		vs.timeDelay += vs.timeDelay < 0 ? 1 : 0;
-		
-		switch (vs.state) {
-		case SERVO_NEUTRAL:
-			vs.position = 90;
-			ESPservoAttach(vs.pin,true);
-			break;
-
-		case SERVO_TO_CLOSED:
-			//-ve rotation rate values will slow down movement
-			//break on negative values. zero and positive will reset timeDelay (positive vals are edge case errors)
-			if (vs.timeDelay < 0) break;
-			vs.timeDelay = vs.rate < 0 ? vs.rate : 0;
-
-			//swing toward minPosition, unless invert is true
-			if (vs.invert) {
-				vs.position += vs.position < maxPosition ? increment : 0;
-			}
-			else {
-				vs.position -= vs.position > minPosition ? increment : 0;
-			}
-
-			if ((vs.position >= maxPosition) || (vs.position <= minPosition)) {
-				vs.state = SERVO_CLOSED;
-			}
-
-			ESPservoAttach(vs.pin, true);
-			break;
-
-		case SERVO_TO_THROWN:
-			//-ve rotation rate values will slow down movement
-			if (vs.timeDelay < 0) break;
-			vs.timeDelay = vs.rate < 0 ? vs.rate : 0;
-
-			//swing toward maxPosition unless invert is true
-			if (vs.invert) {
-				vs.position -= vs.position > minPosition ? increment : 0;
-			}
-			else {
-				vs.position += vs.position < maxPosition ? increment : 0;
-			}
-
-			if ((vs.position >= maxPosition) || (vs.position <= minPosition)) {
-				vs.state = SERVO_THROWN;
-			}
-
-			ESPservoAttach(vs.pin, true);
-			break;
-
-		case SERVO_THROWN:
-			vs.position = vs.invert ? minPosition : maxPosition;
-			if (!vs.continuous) ESPservoAttach(vs.pin, false);
-			break;
-
-		case SERVO_CLOSED:
-			vs.position = vs.invert ? maxPosition : minPosition;
-			if (!vs.continuous) ESPservoAttach(vs.pin, false);
-			break;
-
-		case ASPECT_CLOSED:
-			if ((vs.power) || (vs.ignorePowerParameter)) {
-				//actively drive the pin. Thrown is a high state unless invert is active
-				pinMode(gpioPin, OUTPUT);
-				digitalWrite(gpioPin, vs.invert ? HIGH : LOW);
-			}
-			else {
-				//pin to tri-state
-				pinMode(gpioPin, INPUT);
-			}
-			break;
-
-		case ASPECT_THROWN:
-			if ((vs.power) || (vs.ignorePowerParameter)) {
-				//actively drive the pin. Thrown is a high state unless invert is active
-				pinMode(gpioPin, OUTPUT);
-				digitalWrite(gpioPin, vs.invert ? LOW : HIGH);
-			}
-			else {
-				//pin to tri-state
-				pinMode(gpioPin, INPUT);
-			}
-			break;
-
-
-		case ASPECT_MULTIPLE:
-			// MAScommandSync is set by an LEDstate edge, thus synchronising all changes with the master LED clock.
-			// this prevents short-duration flashses when changing to one of the MAS flashing aspects
-			if (MAScommandSync) assertMASoutput(vs,0);
-			break;
-
-
-		case SENSOR_HIGH:
-		case SENSOR_LOW:
-			//for sensors we repurpose the position parameter to record the input state every 15ms
-			//and this in turn is used to debounce the input 8 zeros or 1s must be seen
-			//vs.invert is used to invert the state BEFORE it is stored.
-
-			if ((vs.deviceType != DEVICE_SENSOR) && (vs.deviceType != DEVICE_SENSOR_WPU)) break;
-			vs.position = vs.position << 1;
-			if (vs.pin == 9) {
-				//virtual pin 9 is actually the A0 analog port where >1 volt is interpreted as high
-				vs.position += analogRead(A0) > 340 ? 1 : 0;
-			}
-			else
-			{ vs.position += digitalRead(gpioPin); }
-			
-						
-
-			//2026-04-21 found the sensor bug.  If you queue a TCP message before you are connected then this caused a crash
-			//this is now fixed in sendEnqueueMessages().  No need to suspend &servoTimer
-
-			//remember that the state is stored after any inversion.  A valid currentState exists
-			//if we read vs.position==0 || 0xFF.
-
-			if (vs.position ==0 || vs.position ==0xFF) {
-				//we have a valid current state, and deal with inversion.
-				bool currentState = vs.position == 0x00 ? vs.invert : !vs.invert;
-				//is this a change from the last recorded state?
-				if ((vs.state == SENSOR_HIGH) && (!currentState)) {
-					//declare low
-					vs.state = SENSOR_LOW;
-					nsLOCONETaccessoryProcessor::sensorEvent(vs.address, false);
-				}
-
-				if ((vs.state == SENSOR_LOW) && (currentState)) {
-					vs.state = SENSOR_HIGH;
-					nsLOCONETaccessoryProcessor::sensorEvent(vs.address, true);
-				}
-			}
-			break;
-
-		case HEARTBEAT_HIGH:
-			//convention is heartbeatLEDstate is activelow
-			if (heartbeatLEDstate) break;
-			digitalWrite(gpioPin, HIGH);
-			vs.state = HEARTBEAT_LOW;
-			break;
-		case HEARTBEAT_LOW:
-			if (!heartbeatLEDstate) break;
-			digitalWrite(gpioPin, LOW);
-			vs.state = HEARTBEAT_HIGH;
-			break;
-
-		case SERVO_BOOT:
-			if (vsBoot == nullptr) {
-				//handle next-up servo to boot. servos are booted in the CLOSED position
-				//and aspects are booted with POWER=off
-				vsBoot =&vs;
-				bootTimer = 34;
-	
-				//refactor as switch.  vs and vsBoot are the same item
-				switch (vs.deviceType) {
-				case DEVICE_SENSOR:
-				case DEVICE_SENSOR_WPU:
-					//special case pin 9 which is a proxy for A0
-					if (vs.pin == 9) {
-						vs.position = 0xFF;  //spoof a high input state
-						vs.state = SENSOR_HIGH;
-						vsBoot = nullptr;
-						bootTimer = 0;
-						break;
-					}
-
-					ESPservoAttach(vs.pin, false);
-					if  (vs.deviceType== DEVICE_SENSOR_WPU)
-					{ pinMode(gpioPin,INPUT_PULLUP); }
-					else{ pinMode(gpioPin, INPUT); }
-					vs.position = 0xFF;  //spoof a high input state
-					vs.state = SENSOR_HIGH;
-					vsBoot = nullptr;
-					bootTimer = 0;
-					break;
-
-				case DEVICE_SERVO:
-					//special case for pin0. This cannot operate as a servo so instead make it a heartbeat indicator
-					if (vs.pin == 0) {
-						vs.state = HEARTBEAT_HIGH;   //DEBUG DISABLE
-						pinMode(gpioPin, OUTPUT);
-						vsBoot = nullptr;
-						bootTimer = 0;
-						//break;
-					}
-					vs.timeDelay = 0;
-					vs.position = vs.invert ? maxPosition : minPosition;
-					ESPservoAttach(vs.pin, true);
-					ESPservoWrite(vs.pin, vs.position);
-					break;
-
-				case DEVICE_MAS:
-					vs.MASstate = 127;
-				case DEVICE_ASPECT:
-					vs.power = false;
-					vs.state = vs.deviceType==DEVICE_MAS ? ASPECT_MULTIPLE : ASPECT_CLOSED;
-					vsBoot = nullptr;
-					bootTimer = 0;
-					ESPservoAttach(vs.pin, false);
-					break;
-				case DEVICE_I2C:
-					vsBoot = nullptr;
-					bootTimer = 0;
-					break;
-
-				}
-
-
-			}
-			else if (vsBoot == &vs) {
-				//This is the current boot-servo. Decrement bootTimer
-				bootTimer -= bootTimer > 0 ? 1 : 0;
-
-				//timed out?
-				if (bootTimer == 0) {
-					vs.state = SERVO_CLOSED;
-					Serial.print(F("pin booted "));
-					Serial.println(vs.pin, DEC);
-					//release for next vs to boot
-					vsBoot = nullptr;
-				}
-			}
-			break;
-		}
-
-		//update servo positions every 15ms
-#ifdef SYNC_PULSE
-		if (vs.deviceType == DEVICE_SERVO) {
-			if (vs.pin != 8) ESPservoWrite(vs.pin, vs.position);
-		}
-#else
-		if (vs.deviceType == DEVICE_SERVO) ESPservoWrite(vs.pin, vs.position);
-#endif // SYNC_PULSE
-
-
-		
-		
-	} //end of auto virtualServoCollection, aka BANK 0
-
-
-#ifdef SYNC_PULSE
-	if (!bootController.hasPCA9685modules) { digitalWrite(NodeMCUmap[8], LOW); return; }
-#else
-	if (!bootController.hasPCA9685modules) return;
-#endif
-
-
-	for (uint8_t activeBank = 1;activeBank < 3;activeBank++) {
-
-	VIRTUALSERVO(*ptrToVSC)[16] = &virtualservoCollectionBank1;  //this points to entire array and does not decay to first element
-	if (activeBank == 2) ptrToVSC = &virtualservoCollectionBank2;
-
-		for (auto& vs : *ptrToVSC) {
-			if (vs.pin > 15) continue;  //invalid pin
-			uint8_t maxPosition = vs.swing + 90;
-			uint8_t minPosition = 90 - vs.swing;
-			//Servo rotation rates. +ve rate values will speed up movement by increasing the movement increment above 1
-			uint8_t increment = vs.rate > 0 ? vs.rate : 1;
-			//.timeDelay is used for -ve rate values
-			vs.timeDelay += vs.timeDelay < 0 ? 1 : 0;
-
-			switch (vs.state) {
-			case SERVO_BOOT:
-				if (vsBoot == nullptr) {
-					//handle next-up servo to boot. servos are booted in the CLOSED position
-					//and aspects are booted with POWER=off
-					vsBoot = (VIRTUALSERVO*)&vs;
-					bootTimer = 34;
-
-					//refactor as switch.  vs and vsBoot are the same item
-					switch (vs.deviceType) {
-					case DEVICE_SERVO:
-						vs.timeDelay = 0;
-						vs.position = vs.invert ? maxPosition : minPosition;  //means we boot at 0 or 180 even though we might normally operate at say 90+-10....
-						//attaches the driver and commands to a specific position immediately
-						PCAservoWrite(&vs, activeBank,true);
-						break;
-
-					case DEVICE_MAS:
-						vs.MASstate = 127;
-					case DEVICE_ASPECT:
-						vs.power = false;
-						vs.state = vs.deviceType == DEVICE_MAS ? ASPECT_MULTIPLE : ASPECT_CLOSED;
-						vsBoot = nullptr;
-						bootTimer = 0;
-						//don't write to the PCA, this is done in ASPECT_X
-						break;
-					}
-				}
-				else if (vsBoot == (VIRTUALSERVO*)&vs) {
-					//This is the current boot-servo. Decrement bootTimer
-					bootTimer -= bootTimer > 0 ? 1 : 0;
-
-					//timed out?
-					if (bootTimer == 0) {
-						vs.state = SERVO_CLOSED;
-						//detach if !vs.continuous	
-						PCAservoWrite(&vs, activeBank, vs.continuous);
-						Serial.print(F("pin booted "));
-						Serial.println(vs.pin, DEC);
-						//release for next vs to boot
-						vsBoot = nullptr;
-					}
-				}
-
-				break;
-
-			case SERVO_NEUTRAL:
-				vs.position = 90;
-				PCAservoWrite(&vs, activeBank,true);
-				break;
-
-			case SERVO_TO_CLOSED:
-				//-ve rotation rate values will slow down movement
-				//reset timeDelay once value is zero or positive (positive is an error edge case)
-				if (vs.timeDelay < 0) break;
-				vs.timeDelay = vs.rate < 0 ? vs.rate : 0;
-
-				//swing toward minPosition, unless invert is true
-				if (vs.invert) {
-					vs.position += vs.position < maxPosition ? increment : 0;
-				}
-				else {
-					vs.position -= vs.position > minPosition ? increment : 0;
-				}
-
-				if ((vs.position >= maxPosition) || (vs.position <= minPosition)) {
-					vs.state = SERVO_CLOSED;
-					//detach if required and break
-					PCAservoWrite(&vs, activeBank, vs.continuous);
-					break;
-				}
-
-				PCAservoWrite(&vs, activeBank, true);
-				break;
-
-			case SERVO_TO_THROWN:
-				//-ve roation rate values will slow down movement
-				if (vs.timeDelay < 0) break;
-				vs.timeDelay = vs.rate < 0 ? vs.rate : 0;
-
-				//swing toward maxPosition unless invert is true
-				if (vs.invert) {
-					vs.position -= vs.position > minPosition ? increment : 0;
-				}
-				else {
-					vs.position += vs.position < maxPosition ? increment : 0;
-				}
-
-				if ((vs.position >= maxPosition) || (vs.position <= minPosition)) {
-					vs.state = SERVO_THROWN;
-					//detach if required and break
-					PCAservoWrite(&vs, activeBank, vs.continuous);
-					break;
-				}
-
-				PCAservoWrite(&vs, activeBank, true);
-				break;
-
-			case SERVO_THROWN:
-				//vs.position = vs.invert ? minPosition : maxPosition;
-				//PCAservoWrite(&vs, activeBank, vs.continuous);
-				//do nothing. PWM will continue to send per last instruction if required, else it was instructed to detach
-				//this saves I2C traffic
-				break;
-
-			case SERVO_CLOSED:
-				//vs.position = vs.invert ? maxPosition : minPosition;
-				//PCAservoWrite(&vs, activeBank, vs.continuous);
-				break;
-
-			case ASPECT_THROWN:
-				//PCA devices do not support tri state, so the vs.power parameter is to be ignored.  We have to drive active high or low
-				//PCAservoWrite is for servo positions.
-				//strictly we don't need to keep updating .setPWM but we'd need a flag to keep track of at least one write
-				if (activeBank == 1) {
-					//vs.invert ? PCAbank1.setPWM(vs.pin, 4096, 0) : PCAbank1.setPWM(vs.pin, 0, 4096);
-					PCAbank1.setPin(vs.pin, 4095, vs.invert);
-					//setPin will interpret 0 as completley off, 4095 as completely on, and has an invert function
-				}
-				else {
-					//vs.invert ? PCAbank2.setPWM(vs.pin, 4096, 0) : PCAbank2.setPWM(vs.pin, 0, 4096);
-					PCAbank2.setPin(vs.pin, 4095, vs.invert);
-				}
-				break;
-
-
-			case ASPECT_CLOSED:
-				if (activeBank == 1) {
-					//vs.invert ? PCAbank1.setPWM(vs.pin, 0, 4096) : PCAbank1.setPWM(vs.pin, 4096, 0);
-					PCAbank1.setPin(vs.pin, 0, vs.invert);
-				}
-				else {
-					//vs.invert ?  PCAbank2.setPWM(vs.pin, 0, 4096): PCAbank2.setPWM(vs.pin, 4096, 0);
-					PCAbank2.setPin(vs.pin, 0, vs.invert);
-				}
-				break;
-			
-
-			case ASPECT_MULTIPLE:
-				// MAScommandSync is set by an LEDstate edge, thus synchronising all changes with the master LED clock.
-				// this prevents short-duration flashses when changing to one of the MAS flashing aspects
-				if (MAScommandSync) assertMASoutput(vs, activeBank);  //debug, do nothing
-				break;
-			
-
-			}//end switch
-
-
-			//Note: if servo positions need updating (i.e. pwm value needs to change) that is done in the code block above
-			//including any calls to PCAservoWrite
-			//the PCA hardware will continue to send the same pwm value indefinately so even if we need vs.continuous, we don't actually
-			//need an I2C write to the PCA hardware.
-						
-			
-			//2026-05-24 re-introduce for debug process-time test. 
-			//if (vs.deviceType == DEVICE_SERVO) PCAservoWrite(&vs, activeBank,true);
-
-		}
-		
-	} //for loop
-
-#ifdef SYNC_PULSE
-	digitalWrite(NodeMCUmap[8], LOW);  
-#endif
-	/*2026-05-24 note on speed tests.  With 160MHz clock, this entire routine executes within 160uS, or at most 1mS when I2C commands are issued to a servo
-	this is well within a 15mS repeat call period.  My concerns that the floating point math might take too long are not bourne out.
-	It is possible, I suppose, that if all PCA servos were commanded to move at once then  we might exceed the 15mS repeat-call interval.
-
-
-	with two full PCAbanks, and continuous calls to update each PWM pin (32 of) over I2C @ 400KHz, the routine takes 6.83mS
-	we can reduce this by means of a change flag, as PWM only needs to be written if there is a change. The PCA hardware itself will keep transmitting 
-	the same PWM independent of further I2C instructions.
-
-	refactor: at the point we are about to set SERVO_THROWN|CLOSED we check whether we want continuous or not.  if no, then set pwm to zero
-	if yes, then do nothing, as the PCA will continue with the last PWM setting.
-	then in SERVO_THROWN|CLOSED itself, we do nothing.
-
-
-	*/
-
-
-}//end function
-
-
-
-//2026-10-12 there's a bug in here, if you write Aspect to bank 2 it will cause a crash on boot.  why? and why not bank1?
-//also we are not testing vs.bank when looking at A0
 
 /// <summary>
 /// PROCESS SERVO POSITIONS AND SIGNAL ASPECTS.  Call every 15mS from a timer.
@@ -3515,14 +1777,6 @@ void PCAservoWrite(VIRTUALSERVO *vs, uint8_t bank, bool attach) {
 		vs->power = false;
 }
 
-static void prompt(bool ok) {
-	//OK
-	//bank0>
-	if (ok) {
-		Serial.println("OK");
-	}
-	Serial.printf("bank %d>\n", bankSelect);
-}
 
 void nsESPaccessory::dumpX (std::string &s) {
 	//use const std::string &s for efficient read only
@@ -3576,3 +1830,7 @@ void nsESPaccessory::replaceAll(std::string& src, const std::string& from, const
 	}
 }
 
+bool nsESPaccessory::tcpConnected() {
+	if (!clientX) return false;
+	return clientX->connected();
+}

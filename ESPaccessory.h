@@ -79,21 +79,23 @@ namespace nsESPaccessory {
 	
 	struct CONTROLLER
 	{
-		long softwareVersion = 20261012;  //yyyymmdd captured as an integer
+		long softwareVersion = 20261108;  //yyyymmdd captured as an integer
 		char AP_SSID[21] = "ACC_ESP";   //local SSID when operating as a stand alone LocoNet server
 		char AP_pwd[21] = "";
 		char AP_IP[17] = "192.168.6.2\0";   //local IP when acting as stand alone LocoNet server
-		char STA_SSID[21] = "Ossonet\0";  //SSID when running as a station on an external WiFi network
-		char STA_pwd[21] = "11223344AA\0";//pwd for station
+		char STA_SSID[21] = "YOUR_SSID\0";  //SSID when running as a station on an external WiFi network
+		char STA_pwd[21] = "1122112211\0";//pwd for station
 		char tcpIP[17] = "192.168.1.121\0";   //when acting as a client, target IP to connect to
 		uint16_t tcpPort = 1234;       //when acting as a client or server, the tcp port
-		char Mode = 'S';  //C denotes client, S server and L as standalone wifi server
+		char Mode = 'J';  //C client manual config | J jrmi client autodiscover | D dcc-esp autodiscover| S server | L as standalone wifi server
 		bool hasPCA9685modules = false; //denotes PCA modules are present
 		uint16_t PCAservoMin = 150;
 		uint16_t PCAservoMax = 600;
 		char MDNS[17] = "ACC_ESP\0";  //mDNS name
 		bool isDirty = false;  //will be true if EEPROM needs to be written
 	};
+
+	//if Mode!=C then Discovery is forced to M
 
 	//make this available as a global
 inline	CONTROLLER bootController;
@@ -110,12 +112,12 @@ inline VIRTUALSERVO virtualservoCollectionBank2[16];
 
 	void commandTurnout(int16_t addr, bool thrown);
 	void commandMAS(int16_t addr, uint8_t state);
-	//bool pollSensor(int16_t addr);
 	int8_t getSensorState(int16_t addr);
 	void dumpX(std::string& s);
 	void replaceAll(std::string& src, const std::string& from, const std::string& to);
 	void setVirtualServoDefaults(void);
 	void bootVirtualServo(void);
+	bool tcpConnected();
 }
 
 #endif

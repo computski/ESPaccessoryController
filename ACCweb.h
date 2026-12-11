@@ -42,8 +42,15 @@ namespace nsACCweb {
 	
 	std::string getWsUri();
 
-	void discoverMyLaptop();
-	void discoverMyLaptopAlt();
+	void sendHardwareStatus(void);
+
+
+	bool discoverJRMI(IPAddress &ip, uint16_t &port);
+
+	bool discoverDCCESP(IPAddress& ip, uint16_t& port);
+
+	void discoverMyDCC();
+	void discoverMyJRMI();
 }
 
 #endif
