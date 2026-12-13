@@ -371,7 +371,7 @@ this <B1> opcode encodes current OUTPUT levels
 	
 	//report the sensor state to the websocket so that any web clients can update their display
 	//this includes sensors with no-set zero dcc addresses.
-	nsACCweb::sendState();
+	nsACCweb::sendStateToWebsocket(++address, event);
 
 }
 

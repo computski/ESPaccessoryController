@@ -1,10 +1,7 @@
 
+/*2026-12-13 bugs
+if you change pin0 of bank1 to aspect, the sensors stop working.  why?
 
-/*2026-10-12 still has some bugs.  the serverDefaults etc need to set bank0|1|2 and we need to use bank0 to handle special
-* treatment of A0 and block setting sensor type on bank 1|2
-
-the boot routine causes a crash on bank2 if any element is an aspect.  i dunno if this is because bank2 is corrupt or some
-other reason.
 */
 
 
@@ -48,8 +45,10 @@ other reason.
 * 
 This module handles all communication whether Serial commands or LocoNet messages.  It also programs up the three available banks of servos
 bank 0 is the ESP8266 device
-bank 1 is an optional PCA 9685 bank on I2C address 0x40
-bank 2 is an optional PCA 9685 bank on I2C address 0x41
+bank 1 is an optional PCF 8574A bank on I2C address 0x38
+bank 2 is an optional PCF 8574A bank on I2C address 0x39
+bank 3 is an optional PCA 9685 bank on I2C address 0x40
+bank 4 is an optional PCA 9685 bank on I2C address 0x41
 
 Note: D0 on the ESP cannot be used as a servo control.  It can only support signal aspects and acting as a sensor.
 
@@ -138,6 +137,17 @@ The A0 analog input could also host a sensor, which we will map to D9.
 So BANK0 CAN HAVE 9 io pins, we will map them as 0 through 8 to mirror the nodemcu naming
 on the PCA9685 device it will be pins 0-15
 
+CAUTION:
+D0 is high at boot. not adviseable to use as a sensor.
+D1 and D2 are free to use the WPU option.
+D3 and D4 are pulled high with on-board resistors.  used for I2C.
+D5-D7 are free to use the WPU option.
+D8 is pulled low with on-board resistor.  Sensor_WPU is not	viable.
+D9 is actually A0.  Sensor_WPU not viable.
+
+
+
+
 */
 
 #include "ESPaccessory.h"
@@ -149,9 +159,12 @@ on the PCA9685 device it will be pins 0-15
 #include <Adafruit_PWMServoDriver.h>
 //https://github.com/adafruit/Adafruit-PWM-Servo-Driver-Library/blob/master/examples/servo/servo.ino
 
+#include <PCF8574.h>
+//https://github.com/RobTillaart/PCF8574
+
 const uint8_t NodeMCUmap[9] = {16,5,4,0,2,14,12,13,15};
 //5,4 are commonly used for SCL,SDA on I2C
-void processServo(void);
+void processDevice(void);
 
 
 #define TRACE
@@ -222,9 +235,11 @@ bool MAScommandSync;
 /*servo control.  VIRTUALSERVO is each virtualised device with its params.  Commanded over serial for testing
 or DCC in normal operation. VIRTUALSERVO objects support both mechanical servos and LED aspect signals */
 
-Adafruit_PWMServoDriver PCAbank1 = Adafruit_PWMServoDriver(0x40);
-Adafruit_PWMServoDriver PCAbank2 = Adafruit_PWMServoDriver(0x41);
+Adafruit_PWMServoDriver PCAbank3 = Adafruit_PWMServoDriver(0x40);
+Adafruit_PWMServoDriver PCAbank4 = Adafruit_PWMServoDriver(0x41);
 
+PCF8574 PCFbank1(0x38);
+PCF8574 PCFbank2(0x39);
 
 
 uint8_t assertMASoutput(VIRTUALSERVO vs,uint8_t bank);
@@ -274,11 +289,12 @@ void nsESPaccessory::ESPaccessorySetup() {
 	//2026-10-12 new block, we run I2C tests and determine now whether we can boot the PCA modules if present
 	//if you use PCA.begin and there is no PCA device, the PCA library will crash the device.
 
-	if (bootController.hasPCA9685modules) {
-		//initialise Wire on bank0, D4 (SDA) and D5 (SCL)
+	if (bootController.hasI2Cmodules) {
+		// SCL is D4 and SDA is D3.  These are already pulled up on the NodeMCU module.
 		//D0 is an RTC pin and does not work with Wire.
-		Wire.begin(NodeMCUmap[4], NodeMCUmap[5]);  //sda,scl
-		Wire.setClock(400000);
+		Wire.begin(NodeMCUmap[3], NodeMCUmap[4]);  //sda,scl
+		//PCF devices officially top out at 100kHz, but we can run them at 200kHz overclocked. 
+		Wire.setClock(200000);
 
 		//vsc[4].deviceType = DEVICE_I2C;   //dealt with inside boot
 		//vsc[5].deviceType = DEVICE_I2C;
@@ -317,17 +333,17 @@ void nsESPaccessory::ESPaccessorySetup() {
 		if (nDevices == 0) {
 			Serial.println(F("No I2C devices found\n"));
 			//disable any calls to the PCA modules because the PCA library will cause a hang and a WDT crash
-			bootController.hasPCA9685modules = false;
+			bootController.hasI2Cmodules = false;
 		}
 		else {
-			if (bootController.hasPCA9685modules) {
+			if (bootController.hasI2Cmodules) {
 				//IMPORTANT: Wire must be started before calling pwm.begin, and if no PCA devices are present
 				//the PWM libary will cause a WDT timeout
-				PCAbank1.begin();
-				PCAbank1.setPWMFreq(50);
+				PCAbank3.begin();
+				PCAbank3.setPWMFreq(50);
 				delay(10);
-				PCAbank2.begin();
-				PCAbank2.setPWMFreq(50);
+				PCAbank4.begin();
+				PCAbank4.setPWMFreq(50);
 				Serial.println(F("boot PCA modules"));
 			}
 		}
@@ -445,7 +461,7 @@ void nsESPaccessory::ESPaccessorySetup() {
 
 
 	//https://sub.nanona.fi/esp8266/hello-world.html
-	os_timer_setfn(&servoTimer, (os_timer_func_t*)processServo, NULL);
+	os_timer_setfn(&servoTimer, (os_timer_func_t*)processDevice, NULL);
 	os_timer_arm(&servoTimer, SERVO_TIMEOUT, true);
 	
 }
@@ -714,7 +730,6 @@ void sendEnqueuedMessages() {
 
 }
 
-
 void stringIPtoArray(char* s, uint8_t* myIP) {
 	//IPAddress class requires the address to be provided as 4 octets
 	char* p = nullptr;
@@ -949,16 +964,30 @@ void checkSerial(void) {
 
 		if (SerialBuffer[0] == 'j') {
 		//DEBUG
-			Serial.printf("power %d\n", virtualservoCollectionBank1[0].power);
-			Serial.printf("cont %d\n", virtualservoCollectionBank1[0].continuous);
-			Serial.printf("posn %d\n", virtualservoCollectionBank1[0].position);
-			Serial.printf("state %d\n", virtualservoCollectionBank1[0].state);
-			Serial.printf("device %d\n\n", virtualservoCollectionBank1[0].deviceType);
-			Serial.printf("power %d\n", virtualservoCollectionBank1[1].power);
-			Serial.printf("cont %d\n", virtualservoCollectionBank1[1].continuous);
-			Serial.printf("posn %d\n", virtualservoCollectionBank1[1].position);
-			Serial.printf("state %d\n", virtualservoCollectionBank1[1].state);
-			Serial.printf("device %d\n", virtualservoCollectionBank1[1].deviceType);
+			Serial.printf("b0p8 state %d posn %d\n", virtualservoCollection[8].state, virtualservoCollection[8].position);
+			Serial.printf("b0p9 state %d posn %d\n", virtualservoCollection[9].state, virtualservoCollection[9].position);
+
+			Serial.printf("b1p0 state %d posn %d\n", virtualservoCollectionBank1[0].state, virtualservoCollectionBank1[0].position);
+			Serial.printf("b1p1 state %d posn %d\n", virtualservoCollectionBank1[1].state, virtualservoCollectionBank1[1].position);
+
+
+			Serial.printf("power %d\n", virtualservoCollectionBank3[0].power);
+			Serial.printf("cont %d\n", virtualservoCollectionBank3[0].continuous);
+			Serial.printf("posn %d\n", virtualservoCollectionBank3[0].position);
+			Serial.printf("state %d\n", virtualservoCollectionBank3[0].state);
+			Serial.printf("device %d\n\n", virtualservoCollectionBank3[0].deviceType);
+			Serial.printf("power %d\n", virtualservoCollectionBank3[1].power);
+			Serial.printf("cont %d\n", virtualservoCollectionBank3[1].continuous);
+			Serial.printf("posn %d\n", virtualservoCollectionBank3[1].position);
+			Serial.printf("state %d\n", virtualservoCollectionBank3[1].state);
+			Serial.printf("device %d\n", virtualservoCollectionBank3[1].deviceType);
+		}
+
+		if (SerialBuffer[0] == 'F') {
+		//DEBUG.
+			setVirtualServoDefaults();
+			Serial.println(F("VS Defaults restored\n"));
+		
 		}
 
 
@@ -1080,13 +1109,13 @@ uint8_t assertMASoutput(VIRTUALSERVO vs, uint8_t bank) {
 		}
 
 		//only invoke .setPWM if we have working I2C comms with the module.  Otherwise a WDT timeout will occur due to the library
-		if (bootController.hasPCA9685modules){
+		if (bootController.hasI2Cmodules){
 			if (bank == 1) {
-					outputState == HI ? PCAbank1.setPin(vs.pin, 4095) : PCAbank1.setPin(vs.pin, 0);
+					outputState == HI ? PCAbank3.setPin(vs.pin, 4095) : PCAbank3.setPin(vs.pin, 0);
 			}
 			else {
-				PCAbank1.setPin(vs.pin, 0, vs.invert);
-				outputState == HI ? PCAbank2.setPin(vs.pin, 4095) : PCAbank2.setPin(vs.pin, 0);
+				PCAbank3.setPin(vs.pin, 0, vs.invert);
+				outputState == HI ? PCAbank4.setPin(vs.pin, 4095) : PCAbank4.setPin(vs.pin, 0);
 			}
 		}
 	}
@@ -1115,8 +1144,8 @@ void nsESPaccessory::commandTurnout(int16_t addr, bool thrown) {
 		};
 
 	for (auto& vs : virtualservoCollection) { localHelper(vs); }
-	for (auto& vs : virtualservoCollectionBank1) { localHelper(vs); }
-	for (auto& vs : virtualservoCollectionBank2) { localHelper(vs); }
+	for (auto& vs : virtualservoCollectionBank3) { localHelper(vs); }
+	for (auto& vs : virtualservoCollectionBank4) { localHelper(vs); }
 
 	if (verbose) {
 		Serial.printf("address %d ", addr);
@@ -1128,7 +1157,7 @@ void nsESPaccessory::commandTurnout(int16_t addr, bool thrown) {
 		}
 	}
 	//send the new state to the websocket clients
-	nsACCweb::sendState();
+	nsACCweb::sendStateToWebsocket();
 }
 
 void nsESPaccessory::commandMAS(int16_t addr, uint8_t state) {
@@ -1142,10 +1171,10 @@ void nsESPaccessory::commandMAS(int16_t addr, uint8_t state) {
 		};
 
 	for (auto& vs : virtualservoCollection) { localHelper(vs); }
-	for (auto& vs : virtualservoCollectionBank1) { localHelper(vs); }
-	for (auto& vs : virtualservoCollectionBank2) { localHelper(vs); }
+	for (auto& vs : virtualservoCollectionBank3) { localHelper(vs); }
+	for (auto& vs : virtualservoCollectionBank4) { localHelper(vs); }
 	//send the new state to the websocket clients
-	nsACCweb::sendState();
+	nsACCweb::sendStateToWebsocket();
 
 }
 
@@ -1153,17 +1182,38 @@ void nsESPaccessory::commandMAS(int16_t addr, uint8_t state) {
 /// <summary>
 /// read debounced state of sensor
 /// </summary>
-/// <param name="addr">dcc address of sensor</param>
-/// <returns>-1 if device not exists, and literal 1:0 state if device does exist</returns>
+/// <param name="addr">DCC address of sensor. Only first matching sensor is returned</param>
+/// <returns>true(1) or false(0) if device exists, -1 if not found</returns>
 int8_t nsESPaccessory::getSensorState(int16_t addr) {
-	//Sensors can only exist in bank0, because Bank1 and Bank2 are PCA modules.
-	//This routine does not report if the state has changed
-	for (auto vs : virtualservoCollection) {
-		if (vs.address != addr) continue;
-		if ((vs.deviceType != DEVICE_SENSOR) && (vs.deviceType != DEVICE_SENSOR_WPU)) continue;
-		bool returnState = vs.state == SENSOR_LOW ? false : true;
-		return vs.invert ? !returnState : returnState;
+	//Sensors can only exist in bank0, 1 & 2. Bank3 and Bank4 are PCA modules.
+	//This routine does not report if the state has changed, only the current state.
+	//We only expect one DCC address to be assigned to a sensor, and will return on the first match. 
+	//IMPORTANT: if a sensor operates inverted, vs.state will be the net result of this.  e.g. if debounced state is low and invert is true, then state is declared high.
+	//this is handled elsewhere.  All this routine does is return vs.state.
+	 
+	//lambda to check each device in nominated bank	
+	auto localHelper = [addr](VIRTUALSERVO& vs) {
+		if (vs.address != addr) return -1;
+		if ((vs.deviceType != DEVICE_SENSOR) && (vs.deviceType != DEVICE_SENSOR_WPU)) return -1;
+		if (vs.state == SENSOR_LOW) return 0;
+		return 1;
+	};
+
+	for (auto& vs : virtualservoCollection) { 
+		int8_t result = localHelper(vs);
+		if (result != -1) return result;
 	}
+
+	for (auto& vs : virtualservoCollectionBank1) {
+		int8_t result = localHelper(vs);
+		if (result != -1) return result;
+	}
+	for (auto& vs : virtualservoCollectionBank2) {
+		int8_t result = localHelper(vs);
+		if (result != -1) return result;
+	}
+	
+	//did not find a matching sensor in any bank
 	return -1;
 }
 
@@ -1179,7 +1229,7 @@ const int EEOFFSET = 192;
 
 
 /// <summary>
-/// set virtual server bank defaults
+/// set virtual server bank defaults. Only affects the virtualservoCollection arrays, not the EEPROM.  
 /// </summary>
 void nsESPaccessory::setVirtualServoDefaults(void) {
 	
@@ -1192,21 +1242,27 @@ void nsESPaccessory::setVirtualServoDefaults(void) {
 			lastBank = bank;
 		}
 		
+		//bank 0,3 and 4 can default to DEVICE_SERVO. bank 1 and 2 need to default to DEVICE_SENSOR_WPU
+
 		//initialise the pin assignments move all servos and aspects to closed position
-			vs.bank = bank;
-			vs.pin = p;
-			vs.invert = 0;
-			vs.position = 90;
-			vs.swing = 25;
-			vs.continuous = 0;
-			vs.state = SERVO_BOOT;
-			vs.power = false;
-			vs.ignorePowerParameter = true;
-			vs.deviceType = DEVICE_SERVO;
-			vs.rate = 0;
-			memset(vs.aspectParameters, MAS_EMPTY_VAL, 4 * ASPECT_PARAMETER_SIZE * sizeof(int8_t));
-			//special case for virtual pin 9 of the Bank 0 ESP servo array, set this as a sensor
-			if ((0==bank) && (9==p)) 	vs.deviceType = DEVICE_SENSOR;
+		vs.address = 0;
+		memset(vs.aspectParameters, MAS_EMPTY_VAL, 4 * ASPECT_PARAMETER_SIZE * sizeof(int8_t));
+		vs.bank = bank;
+		vs.continuous = 0;
+			if ((bank == 1) || (bank == 2)) vs.deviceType = DEVICE_SENSOR_WPU;
+			else vs.deviceType = DEVICE_SERVO;
+		vs.invert = 0;
+		vs.MASstate = 127;
+		vs.pin = p;
+		vs.position = 90;
+		vs.power = false;
+		vs.rate = 0;
+		vs.state = SERVO_BOOT;
+		vs.swing = 25;
+		vs.timeDelay = 0;
+		
+		//special case for virtual pin 9 of the Bank 0 ESP servo array, set this as a sensor
+		if ((0==bank) && (9==p)) vs.deviceType = DEVICE_SENSOR;
 	p++;
 
 	};
@@ -1215,6 +1271,8 @@ void nsESPaccessory::setVirtualServoDefaults(void) {
 	for (auto& vs : virtualservoCollection) { localHelper(vs, 0 ); };
 	for (auto& vs : virtualservoCollectionBank1) { localHelper(vs, 1); };
 	for (auto& vs : virtualservoCollectionBank2) { localHelper(vs, 2); };
+	for (auto& vs : virtualservoCollectionBank3) { localHelper(vs, 3); };
+	for (auto& vs : virtualservoCollectionBank4) { localHelper(vs, 4); };
 
 }
 
@@ -1239,9 +1297,9 @@ void nsESPaccessory::bootVirtualServo(void) {
 			vs.state = SERVO_BOOT;
 
 			//special case on bank0, set certain pins as I2C
-			if ((0 == bank) && bootController.hasPCA9685modules){
+			if ((0 == bank) && bootController.hasI2Cmodules){
+				if (3 == p) vs.deviceType = DEVICE_I2C;
 				if (4 == p) vs.deviceType = DEVICE_I2C;
-				if (5 == p) vs.deviceType = DEVICE_I2C;
 			}
 
 			vs.timeDelay = 0;
@@ -1267,6 +1325,8 @@ void nsESPaccessory::bootVirtualServo(void) {
 	for (auto& vs : virtualservoCollection) { localHelper(vs, 0); };
 	for (auto& vs : virtualservoCollectionBank1) { localHelper(vs, 1); };
 	for (auto& vs : virtualservoCollectionBank2) { localHelper(vs, 2); };
+	for (auto& vs : virtualservoCollectionBank3) { localHelper(vs, 3); };
+	for (auto& vs : virtualservoCollectionBank4) { localHelper(vs, 4); };
 
 }
 
@@ -1280,7 +1340,7 @@ void nsESPaccessory::bootVirtualServo(void) {
 /// </summary>
 void eeGetSettings(void) {
 	CONTROLLER defaultController;  //grab defaults
-	EEPROM.begin(2400);  //ESP does not have dedicated eeprom and must be allocated from Flash.  Need 2400 for 3 banks
+	EEPROM.begin(3400);  //ESP does not have dedicated eeprom and must be allocated from Flash.  Need 3400 for 5 banks
 	int eeAddr = 0;
 	bool factory = false;
 	EEPROM.get(eeAddr, bootController);
@@ -1303,13 +1363,18 @@ void eeGetSettings(void) {
 		eeAddr += sizeof(virtualservoCollectionBank1);
 		EEPROM.put(eeAddr, virtualservoCollectionBank2);
 		eeAddr += sizeof(virtualservoCollectionBank2);
+		//and banks 3 & 4
+		EEPROM.put(eeAddr, virtualservoCollectionBank3);
+		eeAddr += sizeof(virtualservoCollectionBank3);
+		EEPROM.put(eeAddr, virtualservoCollectionBank4);
+		eeAddr += sizeof(virtualservoCollectionBank4);
 
 	}
 		/*either way, now populate our structs with EEprom values*/
 		eeAddr = 0;
 		EEPROM.get(eeAddr, bootController);
 		//eeAddr += sizeof(bootController);
-		eeAddr = EEOFFSET; //bug fix
+		eeAddr = EEOFFSET; //bug fix as bootController seems to vary in size.
 		EEPROM.get(eeAddr, virtualservoCollection);
 		eeAddr += sizeof(virtualservoCollection);
 		//and banks 1 & 2
@@ -1317,8 +1382,13 @@ void eeGetSettings(void) {
 		eeAddr += sizeof(virtualservoCollectionBank1);
 		EEPROM.get(eeAddr, virtualservoCollectionBank2);
 		eeAddr += sizeof(virtualservoCollectionBank2);
+		//and banks 3 & 4
+		EEPROM.get(eeAddr, virtualservoCollectionBank3);
+		eeAddr += sizeof(virtualservoCollectionBank3);
+		EEPROM.get(eeAddr, virtualservoCollectionBank4);
+		eeAddr += sizeof(virtualservoCollectionBank4);
 		
-		Serial.print(F("EEPROM="));
+		Serial.print(F("\n\nEEPROM="));
 		Serial.println(eeAddr, DEC);
 			
 		Serial.print(F("\nsofware version "));
@@ -1344,13 +1414,18 @@ void  nsESPaccessory::eePutSettings(void) {
 
 	EEPROM.put(eeAddr, virtualservoCollection);
 	eeAddr += sizeof(virtualservoCollection);
-//and banks 1 and 2
+	//and banks 1 and 2
 	EEPROM.put(eeAddr, virtualservoCollectionBank1);
 	eeAddr += sizeof(virtualservoCollectionBank1);
 	EEPROM.put(eeAddr, virtualservoCollectionBank2);
 	eeAddr += sizeof(virtualservoCollectionBank2);
+	//and banks 3 and 4
+	EEPROM.put(eeAddr, virtualservoCollectionBank3);
+	eeAddr += sizeof(virtualservoCollectionBank3);
+	EEPROM.put(eeAddr, virtualservoCollectionBank4);
+	eeAddr += sizeof(virtualservoCollectionBank4);
 
-
+	//with 5 banks we are using 3360 bytes
 	EEPROM.commit();
 	trace(Serial.printf("EEPROM commit, bytes %d\r\n", eeAddr);)
 	bootController.isDirty = false;
@@ -1373,11 +1448,14 @@ bool nsESPaccessory::isLoconetHost(void) {
 
 /// <summary>
 /// PROCESS SERVO POSITIONS AND SIGNAL ASPECTS.  Call every 15mS from a timer.
+/// It processes all pins in all banks
 /// </summary>
-void processServo(void) {
+void processDevice(void) {
 	static VIRTUALSERVO* vsBoot = nullptr;
 	static uint8_t bootTimer = 0;
 	static uint8_t tick;
+	
+	
 
 #ifdef SYNC_PULSE
 	digitalWrite(NodeMCUmap[8], HIGH);
@@ -1408,19 +1486,29 @@ void processServo(void) {
 	*/
 
 
-	//2026-10-12 there's a bug for bank1|2 that means ASPECT causes a crash when it boots
-	//fixed: we need to test bootController.hasPCA9685modules
-	
+		
 	auto servoHelper = [](VIRTUALSERVO& vs,int8_t activeBank) {
-
+		static uint8_t pcfbankMask = 0xFF;
 		//exit if pin not valid
-		if (activeBank==0) {
+		switch (activeBank) {
+		case 0:
 #ifdef  SYNC_PULSE		
 			if (vs.pin == 7) return;
 #endif 		
 			if (vs.pin >= 10) return;
-		}
-		else {
+			break;
+	
+		case 1:
+		case 2:
+			//reset bank mask to 1s
+			if (vs.pin == 0) {
+				pcfbankMask = 0xFF;
+				//read the full bank value now. these values are buffered and available through the .value() method as we iterate each pin
+				activeBank == 1 ? PCFbank1.read8() : PCFbank2.read8();
+			}
+			if (vs.pin >= 8) return;
+			break;
+		default:
 			if (vs.pin >= 16) return;
 		}
 
@@ -1439,8 +1527,8 @@ void processServo(void) {
 		switch (vs.state) {
 		case SERVO_NEUTRAL:
 			vs.position = 90;
-			if (0==activeBank) {ESPservoAttach(vs.pin, true);}
-			else { PCAservoWrite(&vs, activeBank, true);}
+			if (0 == activeBank) { ESPservoAttach(vs.pin, true); }
+			else { PCAservoWrite(&vs, activeBank, true); }
 			break;
 
 		case SERVO_TO_CLOSED:
@@ -1461,8 +1549,19 @@ void processServo(void) {
 				vs.state = SERVO_CLOSED;
 			}
 
-			if (0==activeBank ) { ESPservoAttach(vs.pin, true); }
-			else { PCAservoWrite(&vs, activeBank, true); }
+			//servos are only supported on bank 0, 3 and 4.
+			switch (activeBank) {
+			case 0:
+				ESPservoAttach(vs.pin, true);
+				break;
+
+			case 3:
+			case 4:
+				PCAservoWrite(&vs, activeBank, true);
+				break;
+
+			}
+						
 			break;
 
 		case SERVO_TO_THROWN:
@@ -1482,8 +1581,15 @@ void processServo(void) {
 				vs.state = SERVO_THROWN;
 			}
 
-			if (activeBank == 0) { ESPservoAttach(vs.pin, true); }
-			else { PCAservoWrite(&vs, activeBank, true); }
+			switch (activeBank) {
+			case 0:
+				ESPservoAttach(vs.pin, true);
+				break;
+			case 3:
+			case 4:
+				PCAservoWrite(&vs, activeBank, true);
+				break;
+			}
 			break;
 
 		case SERVO_THROWN:
@@ -1499,6 +1605,8 @@ void processServo(void) {
 			break;
 
 		case ASPECT_CLOSED:
+			//JRMI convention is closed = low, open = high
+			//for pcf banks we write to an output mask and output this on the 8th bit
 			switch (activeBank) {
 
 			case 0:
@@ -1512,14 +1620,25 @@ void processServo(void) {
 					pinMode(gpioPin, INPUT);
 				}
 				break;
+
 			case 1:
-				if (!bootController.hasPCA9685modules) break;
-				PCAbank1.setPin(vs.pin, 0, vs.invert);
+			case 2:
+				//PCF banks can only drive low, not high.  They are open drain.
+				if ((vs.power) || (vs.ignorePowerParameter)) {
+					//actively drive the pin low?
+					if (vs.invert) break;
+					bitClear(pcfbankMask, vs.pin);
+				}
 				break;
 
-			case 2:
-				if (!bootController.hasPCA9685modules) break;
-				PCAbank2.setPin(vs.pin, 0, vs.invert);
+			case 3:
+				if (!bootController.hasI2Cmodules) break;
+				PCAbank3.setPin(vs.pin, 0, vs.invert);
+				break;
+
+			case 4:
+				if (!bootController.hasI2Cmodules) break;
+				PCAbank4.setPin(vs.pin, 0, vs.invert);
 				break;
 			}
 			break;
@@ -1537,16 +1656,27 @@ void processServo(void) {
 					pinMode(gpioPin, INPUT);
 				}
 				break;
+
 			case 1:
-				//PCA devices do not support tri state, so the vs.power parameter is to be ignored.  We have to drive active high or low
-				//strictly we don't need to keep updating .setPWM but we'd need a flag to keep track of at least one write
-				if (!bootController.hasPCA9685modules) break;
-				PCAbank1.setPin(vs.pin, 4095, vs.invert);
+			case 2:
+				//PCF banks can only drive low, not high.  They are open drain.
+				if ((vs.power) || (vs.ignorePowerParameter)) {
+					//actively drive the pin low?
+					if (!vs.invert) break;
+					bitClear(pcfbankMask, vs.pin);
+				}
 				break;
 
-			case 2:
-				if (!bootController.hasPCA9685modules) break;
-				PCAbank2.setPin(vs.pin, 4095, vs.invert);
+			case 3:
+				//PCA devices do not support tri state, so the vs.power parameter is to be ignored.  We have to drive active high or low
+				//strictly we don't need to keep updating .setPWM but we'd need a flag to keep track of at least one write
+				if (!bootController.hasI2Cmodules) break;
+				PCAbank3.setPin(vs.pin, 4095, vs.invert);
+				break;
+
+			case 4:
+				if (!bootController.hasI2Cmodules) break;
+				PCAbank4.setPin(vs.pin, 4095, vs.invert);
 				break;
 			}
 			break;
@@ -1561,33 +1691,61 @@ void processServo(void) {
 
 		case SENSOR_HIGH:
 		case SENSOR_LOW:
-			//sensors are not supported on PCA banks
-			if (activeBank != 0) break;
+			//sensors are not supported on PCA banks 3 & 4
+			//bank 0 is the ESP, and bank 1 and 2 are PCF which requires an I2C read
+			if (activeBank >2) break;
+			
 			//for sensors we repurpose the position parameter to record the input state every 15ms		
 			//and this in turn is used to debounce the input 8 zeros or 1s must be seen		
 			if ((vs.deviceType != DEVICE_SENSOR) && (vs.deviceType != DEVICE_SENSOR_WPU)) break;
 			vs.position = vs.position << 1;
-			if (vs.pin == 9) {
-				//virtual pin 9 is actually the A0 analog port where >1 volt is interpreted as high	
-				vs.position += analogRead(A0) > 340 ? 1 : 0;
-			}
-			else
-			{
-				vs.position += digitalRead(gpioPin);
-			}
+			
+			//for logic inversion, we invert the captured state and store in vs.position.  This means vs.state is always the desired post debounce, post inversion state.
+				switch (activeBank) {
+				case 0:
+					if (vs.pin == 9) {
+						//process the A0 analog pin.
+						vs.invert ? (vs.position += analogRead(A0) > 340 ? 0 : 1) : (vs.position += analogRead(A0) > 340 ? 1 : 0);
+					}
+					else {
+						vs.invert ? (vs.position += digitalRead(gpioPin) == LOW ? 1 : 0) : (vs.position += digitalRead(gpioPin) == HIGH ? 1 : 0);
+					}
+					break;
+
+				case 1:
+					//PCF banks are bulk read once per 15mS, rather than reading each pin sequentially.
+					//the read value is available through .value()
+					//process the specific input
+					vs.invert ? (vs.position += (PCFbank1.value() >> vs.pin) & 0x01 ? 0 : 1) : (vs.position += (PCFbank1.value() >> vs.pin) & 0x01 ? 1 : 0);
+					break;
+				case 2:
+					vs.invert ? (vs.position += (PCFbank2.value() >> vs.pin) & 0x01 ? 0 : 1) : (vs.position += (PCFbank2.value() >> vs.pin) & 0x01 ? 1 : 0);
+					break;
+
+				default:
+					//bank 3 or 4. we should never reach this code branch.
+					goto exit_sensor;
+					break;
+				}
+
 
 			//2026-04-21 found the sensor bug.  If you queue a TCP message before you are connected then this caused a crash		
 			//this is now fixed in sendEnqueueMessages().  No need to suspend &servoTimer		
-			if ((vs.state == SENSOR_HIGH) && (vs.position == 0)) {
-				//declare low
-				nsLOCONETaccessoryProcessor::sensorEvent(vs.address, false);
-				vs.state = SENSOR_LOW;
-			}
 
-			if ((vs.state == SENSOR_LOW) && (vs.position == 0xFF)) {
-				nsLOCONETaccessoryProcessor::sensorEvent(vs.address, true);
-				vs.state = SENSOR_HIGH;
-			}
+			//declare a new state if we have 8 consecutive high or low readings.  This is a debounced state change		
+				if ((vs.state == SENSOR_HIGH) && (vs.position == 0)) {
+					//declare low FIRST, then report it
+					vs.state = SENSOR_LOW;
+					nsLOCONETaccessoryProcessor::sensorEvent(vs.address, false);
+					break;
+				}
+
+				if ((vs.state == SENSOR_LOW) && (vs.position == 0xFF)) {
+					vs.state = SENSOR_HIGH;
+					nsLOCONETaccessoryProcessor::sensorEvent(vs.address, true);
+					break;
+				}
+			exit_sensor:
 			break;
 
 		case HEARTBEAT_HIGH:
@@ -1615,29 +1773,33 @@ void processServo(void) {
 				switch (vs.deviceType) {
 				case DEVICE_SENSOR:
 				case DEVICE_SENSOR_WPU:
-					if (activeBank != 0) {
-						vsBoot = nullptr;
-						bootTimer = 0;
+					Serial.print(F("Sensor boot "));
+					Serial.println(vs.pin, DEC);
+					//bank and pin specific configuration
+					switch (activeBank) {
+					case 0:
+						//pin 9 of bank 0 is actually A0 and requires no configuration
+						if (vs.pin != 9) {
+							ESPservoAttach(vs.pin, false);
+							vs.deviceType == DEVICE_SENSOR_WPU ? (pinMode(gpioPin, INPUT_PULLUP)):(pinMode(gpioPin, INPUT));
+						}
 						break;
-					}
-					//special case pin 9 which is a proxy for A0
-					if (vs.pin == 9) {
-						vs.position = 0xFF;  //spoof a high input state
-						vs.state = SENSOR_HIGH;
-						vsBoot = nullptr;
-						bootTimer = 0;
-						break;
-					}
 
-					ESPservoAttach(vs.pin, false);
-					if (vs.deviceType == DEVICE_SENSOR_WPU)
-					{
-						pinMode(gpioPin, INPUT_PULLUP);
-					}
-					else { pinMode(gpioPin, INPUT); }
+					case 1:
+						//configure pin as a sensor input. This is the same as writing 1, which takes the output WPU.  only 0 drive and active low
+						PCFbank1.write(vs.pin, HIGH);
+						break;
+
+					case 2:
+						PCFbank2.write(vs.pin, HIGH);
+						break;
+											
+					}//end switch
+
+					vsBoot = nullptr;
 					vs.position = 0xFF;  //spoof a high input state
 					vs.state = SENSOR_HIGH;
-					vsBoot = nullptr;
+					//immediately move on to next device
 					bootTimer = 0;
 					break;
 
@@ -1671,7 +1833,10 @@ void processServo(void) {
 					vsBoot = nullptr;
 					bootTimer = 0;
 					if (0==activeBank) ESPservoAttach(vs.pin, false);
+					Serial.print(F("MAS/Aspect boot "));
+					Serial.println(vs.pin, DEC);
 					break;
+
 				case DEVICE_I2C:
 					vsBoot = nullptr;
 					bootTimer = 0;
@@ -1689,7 +1854,7 @@ void processServo(void) {
 					vs.state = SERVO_CLOSED;   //2026-10-04 what if its not a servo?  say its mas or a sensor?
 					//detach if !vs.continuous
 					if (activeBank!=0) PCAservoWrite(&vs, activeBank, vs.continuous);
-					Serial.print(F("pin booted "));
+					Serial.print(F("pin boot "));
 					Serial.println(vs.pin, DEC);
 					//release for next vs to boot
 					vsBoot = nullptr;
@@ -1698,27 +1863,42 @@ void processServo(void) {
 			break;
 		}
 
-		//update servo positions every 15ms. This is only required on bank 0
-		//bank 1 and 2, continually transmit servo position data and are updated in the lambda function	
-		//using calls to PCAservoWrite()		
 
-		if (activeBank != 0) return;
+		//perform any final actions
+		switch (activeBank) {
+		case 0:
+			//update servo positions every 15ms. This is only required on bank 0
+			//bank 3 and 4, continually transmit servo position data and are updated in the lambda function	
+			//using calls to PCAservoWrite()		
+
 #ifdef SYNC_PULSE		
-		if (vs.deviceType == DEVICE_SERVO) {
-			if (vs.pin != 8) ESPservoWrite(vs.pin, vs.position);
-		}
+			if (vs.deviceType == DEVICE_SERVO) {
+				if (vs.pin != 8) ESPservoWrite(vs.pin, vs.position);
+			}
 #else		
-		if (vs.deviceType == DEVICE_SERVO) ESPservoWrite(vs.pin, vs.position);
+			if (vs.deviceType == DEVICE_SERVO) ESPservoWrite(vs.pin, vs.position);
 #endif // SYNC_PULSE		
+			break;
 
+		case 1:
+			//pcf banks are written once after all 8 bits are processed
+			if (vs.pin == 8) PCFbank1.write8(pcfbankMask);
+			break;
+
+		case 2:
+			if (vs.pin == 8) PCFbank2.write8(pcfbankMask);
+			break;
+
+		}
 
 		};  //end lambda
-
 
 
 	for (auto& vs : virtualservoCollection) { servoHelper(vs, 0); }
 	for (auto& vs : virtualservoCollectionBank1) { servoHelper(vs, 1); }
 	for (auto& vs : virtualservoCollectionBank2) { servoHelper(vs, 2); }
+	for (auto& vs : virtualservoCollectionBank3) { servoHelper(vs, 3); }
+	for (auto& vs : virtualservoCollectionBank4) { servoHelper(vs, 4); }
 
 
 #ifdef SYNC_PULSE
@@ -1733,11 +1913,11 @@ void processServo(void) {
 
 /*
 //PCA notes
-//PCAbank1.setPWM(vs.pin, whenOn, whenOff);  whenOn is usually 0, whenOff is when 0-4096 that output goes low
+//PCAbank3.setPWM(vs.pin, whenOn, whenOff);  whenOn is usually 0, whenOff is when 0-4096 that output goes low
 //if both are zero then presumably there is no high pulse
 //
-//PCAbank1.setPin(pin, pulse value, invert);  pulse value is 0-4096 where 0 is completely OFF unless invert is true
-//PCAbank1.setOutputMode(totem);  true for totem outputs, false for open drain. this is global and all outputs will be of same type.
+//PCAbank3.setPin(pin, pulse value, invert);  pulse value is 0-4096 where 0 is completely OFF unless invert is true
+//PCAbank3.setOutputMode(totem);  true for totem outputs, false for open drain. this is global and all outputs will be of same type.
 */
 
 
@@ -1746,33 +1926,34 @@ void processServo(void) {
 /// accepts a virtual servo member, processes it per position and updates it
 /// </summary>
 /// <param name="vs">target vs</param>
-/// <param name="bank">bank 1 or 2</param>
+/// <param name="bank">bank 3 or 4</param>
 /// <param name="attach">true if pwm active. False sets output hard low.</param>
 void PCAservoWrite(VIRTUALSERVO *vs, uint8_t bank, bool attach) {
 	//the PCA library will cause a hang and WDT crash if no PCA modules present
-	if (!bootController.hasPCA9685modules) return;
+	if (!bootController.hasI2Cmodules) return;
 	if (vs->pin > 15) return;
-	if (bank == 0) return;
+	if (bank <3) return;
+	
 	if (attach) {
 		float d = vs->position / 180.0;
 		d *= (bootController.PCAservoMax - bootController.PCAservoMin);  //full range
 		d += bootController.PCAservoMin;  //add min pulse offset
-		if (bank == 1) {
-			PCAbank1.setPWM(vs->pin, 0, (uint16_t)d);
+		if (bank == 3) {
+			PCAbank3.setPWM(vs->pin, 0, (uint16_t)d);
 		}
 		else {
-			PCAbank2.setPWM(vs->pin, 0, (uint16_t)d);
+			PCAbank4.setPWM(vs->pin, 0, (uint16_t)d);
 		}
 		vs->power = true;
 		return;
 	}
 	//detach, pull output low
 		if (!vs->power) return;
-		if (bank == 1) {
-			PCAbank1.setPin(vs->pin, 0, false);
+		if (bank == 3) {
+			PCAbank3.setPin(vs->pin, 0, false);
 		}
 		else {
-			PCAbank2.setPin(vs->pin, 0, false);
+			PCAbank4.setPin(vs->pin, 0, false);
 		}
 		vs->power = false;
 }

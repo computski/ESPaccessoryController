@@ -52,7 +52,7 @@ void getHardware(AsyncWebServerRequest* request) {
 	JsonDocument doc;
 	doc["wsUri"] = getWsUri();
 	doc["cpu"] = ESP.getCpuFreqMHz();
-	doc["hasPCA"] = nsESPaccessory::bootController.hasPCA9685modules;
+	doc["hasPCA"] = nsESPaccessory::bootController.hasI2Cmodules;
 	doc["heap"] = ESP.getFreeHeap();
 	
 	
@@ -163,7 +163,8 @@ void nsACCweb::onWsEvent(AsyncWebSocket* server, AsyncWebSocketClient* client, A
 				processHardware(doc);
 				return;
 			}
-			if (strcmp(sPage, "bank0") == 0 || strcmp(sPage, "bank1") == 0 || strcmp(sPage, "bank2") == 0) {
+			
+			if (strcmp(sPage, "bank0") == 0 || strcmp(sPage, "bank1") == 0 || strcmp(sPage, "bank2") == 0 || strcmp(sPage, "bank3") == 0 || strcmp(sPage, "bank4") == 0) {
 				//valid actions are poll|write|read|command
 				if ("command" == doc["action"]){
 					processCommand(doc);
@@ -174,8 +175,10 @@ void nsACCweb::onWsEvent(AsyncWebSocket* server, AsyncWebSocketClient* client, A
 				return;
 			}
 		
+
+
 			if (strcmp(sPage, "state") == 0) {  //DEBUG - remove from prod
-				sendState();
+				sendStateToWebsocket();
 				return;
 			}
 		}
@@ -357,7 +360,7 @@ void nsACCweb::processHardware(JsonDocument& doc) {
 
 		v = doc["I2C"];
 		if (v != nullptr) {
-			bootController.hasPCA9685modules = (strcmp(v, "true") == 0) ? true : false;
+			bootController.hasI2Cmodules = (strcmp(v, "true") == 0) ? true : false;
 			bootController.isDirty = true;
 		}
 
@@ -389,7 +392,7 @@ void nsACCweb::processHardware(JsonDocument& doc) {
 	out["STA_SSID"] = bootController.STA_SSID;
 	out["STA_pwd"] = bootController.STA_pwd[0] == '\0' ? "none" : "*****";
 	out["networkIP"] = WiFi.localIP().toString();  //when connected to a router
-	out["I2C"] = bootController.hasPCA9685modules;
+	out["I2C"] = bootController.hasI2Cmodules;
 	out["tcpConnected"] = nsESPaccessory::tcpConnected();
 
 	sendJson(out);
@@ -524,6 +527,8 @@ void nsACCweb::processBank(JsonDocument& doc) {
 		if ("bank0" == doc["page"]) { for (auto& vs : virtualservoCollection) { localHelperWrite(vs); } }
 		if ("bank1" == doc["page"]) { for (auto& vs : virtualservoCollectionBank1) { localHelperWrite(vs); } }
 		if ("bank2" == doc["page"]) { for (auto& vs : virtualservoCollectionBank2) { localHelperWrite(vs); } }
+		if ("bank3" == doc["page"]) { for (auto& vs : virtualservoCollectionBank3) { localHelperWrite(vs); } }
+		if ("bank4" == doc["page"]) { for (auto& vs : virtualservoCollectionBank4) { localHelperWrite(vs); } }
 		eePutSettings();
 	}
 
@@ -536,24 +541,35 @@ void nsACCweb::processBank(JsonDocument& doc) {
 		for (uint8_t r = 5; r < 10; r++) { localHelperOutput(virtualservoCollection[r]); }
 	}
 
+	//see if we can send all 8 pins in one go.
 	if ("bank1" == doc["page"]) {
-		for (uint8_t r = 0; r < 5; r++) { localHelperOutput(virtualservoCollectionBank1[r]); }
+		for (uint8_t r = 0; r < 9; r++) { localHelperOutput(virtualservoCollectionBank1[r]); }
 		sendJson(out);
-		pins = out["pins"].to<JsonArray>();
-		for (uint8_t r = 5; r < 10; r++) { localHelperOutput(virtualservoCollectionBank1[r]); }
-		sendJson(out);
-		pins = out["pins"].to<JsonArray>();
-		for (uint8_t r = 10; r < 16; r++) { localHelperOutput(virtualservoCollectionBank1[r]); }
 	}
 
 	if ("bank2" == doc["page"]) {
-		for (uint8_t r = 0; r < 5; r++) { localHelperOutput(virtualservoCollectionBank2[r]); }
+		for (uint8_t r = 0; r < 9; r++) { localHelperOutput(virtualservoCollectionBank2[r]); }
+		sendJson(out);
+	}
+
+	if ("bank3" == doc["page"]) {
+		for (uint8_t r = 0; r < 5; r++) { localHelperOutput(virtualservoCollectionBank3[r]); }
 		sendJson(out);
 		pins = out["pins"].to<JsonArray>();
-		for (uint8_t r = 5; r < 10; r++) { localHelperOutput(virtualservoCollectionBank2[r]); }
+		for (uint8_t r = 5; r < 10; r++) { localHelperOutput(virtualservoCollectionBank3[r]); }
 		sendJson(out);
 		pins = out["pins"].to<JsonArray>();
-		for (uint8_t r = 10; r < 16; r++) { localHelperOutput(virtualservoCollectionBank2[r]); }
+		for (uint8_t r = 10; r < 16; r++) { localHelperOutput(virtualservoCollectionBank3[r]); }
+	}
+
+	if ("bank4" == doc["page"]) {
+		for (uint8_t r = 0; r < 5; r++) { localHelperOutput(virtualservoCollectionBank4[r]); }
+		sendJson(out);
+		pins = out["pins"].to<JsonArray>();
+		for (uint8_t r = 5; r < 10; r++) { localHelperOutput(virtualservoCollectionBank4[r]); }
+		sendJson(out);
+		pins = out["pins"].to<JsonArray>();
+		for (uint8_t r = 10; r < 16; r++) { localHelperOutput(virtualservoCollectionBank4[r]); }
 	}
 
 	sendJson(out);
@@ -565,10 +581,10 @@ void nsACCweb::processBank(JsonDocument& doc) {
 /// <summary>
 /// Send websocket giving status updates to all banks.  Call this after processing a turnout or MAS command, or a sensor change.
 /// </summary>
-void nsACCweb::sendState(void) {
+void nsACCweb::sendStateToWebsocket(void) {
 	
 	using namespace nsESPaccessory;
-	Serial.println("sendState");  //debug
+	Serial.println("ws sendState");  //debug
 	JsonDocument out;
 	out.clear();
 	out["page"] = "bank0";
@@ -591,16 +607,97 @@ void nsACCweb::sendState(void) {
 	// the websocket output should be small enough we can send all pins in each back in one go.
 	for (auto& vs : virtualservoCollection) { localHelperOutput(vs); }
 	sendJson(out);
+
 	pins = out["pins"].to<JsonArray>();
 	out["page"] = "bank1";
 	for (auto& vs : virtualservoCollectionBank1) { localHelperOutput(vs); }
 	sendJson(out);
 	pins = out["pins"].to<JsonArray>();
 	out["page"] = "bank2";
-	for (auto& vs : virtualservoCollectionBank2) { localHelperOutput(vs); }
+	for (auto& vs : virtualservoCollectionBank2	) { localHelperOutput(vs); }
+	sendJson(out);
+
+	pins = out["pins"].to<JsonArray>();
+	out["page"] = "bank3";
+	for (auto& vs : virtualservoCollectionBank3) { localHelperOutput(vs); }
+	sendJson(out);
+	pins = out["pins"].to<JsonArray>();
+	out["page"] = "bank4";
+	for (auto& vs : virtualservoCollectionBank4) { localHelperOutput(vs); }
 	sendJson(out);
 
 }
+
+/// <summary>
+/// overload. send a state update for a specific dcc address.
+/// <param name="address">dcc address, non zero</param>
+/// </summary>
+void nsACCweb::sendStateToWebsocket(uint16_t address, int8_t event) {
+	if (nsESPaccessory::getVerbose()) {
+		Serial.printf("ws event %d val %d\n", address, event);
+	};
+
+	if (address == 0) return;
+
+	//keep event for now, for debug purposes.
+
+	using namespace nsESPaccessory;
+	JsonDocument out;
+	out.clear();
+	out["page"] = "bank0";
+	out["action"] = "state";
+	// Create the pins[] array inside the main object
+	JsonArray pins = out["pins"].to<JsonArray>();
+
+	auto localHelperOutput = [&pins,address](VIRTUALSERVO& vs) {
+		// Add a "pin" object
+		//note servos have interstitial states such as servo-to-thrown.  Report these as thrown|closed because that is the ultimate state.
+		//return true if the pin corresponding to the address was found.
+		if (vs.address != address) return false;
+		const size_t servoStateSize = 13;
+		const std::string servoState[servoStateSize] = { "Neutral","Thrown","Thrown","Closed","Closed","x","Thrown","Closed","MAS","High","Low","x","x" };
+		JsonObject pin = pins.add<JsonObject>();
+		pin["pin"] = vs.pin;
+		pin["MASstate"] = vs.MASstate;  //vs.state
+		if (vs.state < servoStateSize) pin["state"] = servoState[vs.state];
+		Serial.printf("found state %d\n",vs.state);
+
+		return true;
+		};
+
+	bool found = false;
+
+	for (auto& vs : virtualservoCollection) { found |= localHelperOutput(vs); }
+	if (found )	sendJson(out);
+
+	pins = out["pins"].to<JsonArray>();
+	out["page"] = "bank1";
+	found = false;
+	for (auto& vs : virtualservoCollectionBank1) { found |= localHelperOutput(vs); }
+	if (found)	sendJson(out);
+
+	pins = out["pins"].to<JsonArray>();
+	out["page"] = "bank2";
+	found = false;
+	for (auto& vs : virtualservoCollectionBank2) { found |= localHelperOutput(vs); }
+	if (found)	sendJson(out);
+
+	pins = out["pins"].to<JsonArray>();
+	out["page"] = "bank3";
+	found = false;
+	for (auto& vs : virtualservoCollectionBank3) { found |= localHelperOutput(vs); }
+	if (found)	sendJson(out);
+	pins = out["pins"].to<JsonArray>();
+	out["page"] = "bank4";
+	found = false;
+	for (auto& vs : virtualservoCollectionBank4) { found |= localHelperOutput(vs); }
+	if (found)	sendJson(out);
+
+
+
+}
+
+
 
 /// <summary>
 /// deals with incoming websocket command.  Commands must start with Ucase
@@ -658,8 +755,7 @@ void nsACCweb::processCommand(JsonDocument& doc) {
 			//also send state update over Loconet, but not for neutral
 			nsLOCONETaccessoryProcessor::turnoutEvent(vs.address, (vs.state == SERVO_TO_THROWN));
 			if ("Neutral" == matchedPin["command"]) vs.state = SERVO_NEUTRAL;
-			
-			
+						
 			break;
 
 		}
@@ -669,16 +765,19 @@ void nsACCweb::processCommand(JsonDocument& doc) {
 	if ("bank0" == doc["page"]) {
 		for (auto& vs : virtualservoCollection) { localHelperCommand(vs); }
 	}
-	if ("bank1" == doc["page"]) {
-		for (auto& vs : virtualservoCollectionBank1) { localHelperCommand(vs); }
+
+	//bank 1 & 2 do not support servos and thus cannot websocket support commands
+
+	if ("bank3" == doc["page"]) {
+		for (auto& vs : virtualservoCollectionBank3) { localHelperCommand(vs); }
 	}
-	if ("bank2" == doc["page"]) {
-		for (auto& vs : virtualservoCollectionBank2	) { localHelperCommand(vs); }
+	if ("bank4" == doc["page"]) {
+		for (auto& vs : virtualservoCollectionBank4	) { localHelperCommand(vs); }
 	}
 
 
 	//send a state update to the websocket clients
-	sendState();
+	sendStateToWebsocket();
 
 }
 

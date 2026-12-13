@@ -79,7 +79,7 @@ namespace nsESPaccessory {
 	
 	struct CONTROLLER
 	{
-		long softwareVersion = 20261108;  //yyyymmdd captured as an integer
+		long softwareVersion = 20261212;  //yyyymmdd captured as an integer
 		char AP_SSID[21] = "ACC_ESP";   //local SSID when operating as a stand alone LocoNet server
 		char AP_pwd[21] = "";
 		char AP_IP[17] = "192.168.6.2\0";   //local IP when acting as stand alone LocoNet server
@@ -88,7 +88,7 @@ namespace nsESPaccessory {
 		char tcpIP[17] = "192.168.1.121\0";   //when acting as a client, target IP to connect to
 		uint16_t tcpPort = 1234;       //when acting as a client or server, the tcp port
 		char Mode = 'J';  //C client manual config | J jrmi client autodiscover | D dcc-esp autodiscover| S server | L as standalone wifi server
-		bool hasPCA9685modules = false; //denotes PCA modules are present
+		bool hasI2Cmodules = false; //denotes I2C modules are present
 		uint16_t PCAservoMin = 150;
 		uint16_t PCAservoMax = 600;
 		char MDNS[17] = "ACC_ESP\0";  //mDNS name
@@ -99,9 +99,11 @@ namespace nsESPaccessory {
 
 	//make this available as a global
 inline	CONTROLLER bootController;
-inline VIRTUALSERVO virtualservoCollection[10];
-inline VIRTUALSERVO virtualservoCollectionBank1[16];
-inline VIRTUALSERVO virtualservoCollectionBank2[16];
+inline VIRTUALSERVO virtualservoCollection[10];		 //ESP8266 bank
+inline VIRTUALSERVO virtualservoCollectionBank1[8];  //PCF8574A bank
+inline VIRTUALSERVO virtualservoCollectionBank2[8];  //PCF8574A bank
+inline VIRTUALSERVO virtualservoCollectionBank3[16]; //PCA9685 bank
+inline VIRTUALSERVO virtualservoCollectionBank4[16]; //PCA9685 bank
 
 	void ESPaccessoryLoop();
 	void ESPaccessorySetup();
