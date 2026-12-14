@@ -398,7 +398,10 @@ void nsACCweb::processHardware(JsonDocument& doc) {
 	sendJson(out);
 }
 
-
+/// <summary>
+/// process an incoming json doc to perform an action on a matching bank
+/// </summary>
+/// <param name="doc"></param>
 void nsACCweb::processBank(JsonDocument& doc) {
 	//Not all arduino compilers support std::size(something) so we use const size_t and define them.
 	
@@ -632,15 +635,12 @@ void nsACCweb::sendStateToWebsocket(void) {
 /// overload. send a state update for a specific dcc address.
 /// <param name="address">dcc address, non zero</param>
 /// </summary>
-void nsACCweb::sendStateToWebsocket(uint16_t address, int8_t event) {
-	if (nsESPaccessory::getVerbose()) {
-		Serial.printf("ws event %d val %d\n", address, event);
-	};
-
+void nsACCweb::sendStateToWebsocket(uint16_t address) {
+	if (nsESPaccessory::getVerbose()) Serial.printf("ws event %d\n", address);
+	
 	if (address == 0) return;
 
 	//keep event for now, for debug purposes.
-
 	using namespace nsESPaccessory;
 	JsonDocument out;
 	out.clear();
@@ -692,7 +692,6 @@ void nsACCweb::sendStateToWebsocket(uint16_t address, int8_t event) {
 	found = false;
 	for (auto& vs : virtualservoCollectionBank4) { found |= localHelperOutput(vs); }
 	if (found)	sendJson(out);
-
 
 
 }

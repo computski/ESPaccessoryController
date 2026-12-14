@@ -38,7 +38,7 @@ namespace nsACCweb {
 	void processHardware(JsonDocument &doc);
 	void processBank(JsonDocument& doc);
 	void sendStateToWebsocket(void);
-	void sendStateToWebsocket(uint16_t address, int8_t event);
+	void sendStateToWebsocket(uint16_t address);
 	void processCommand(JsonDocument& doc);
 	
 	std::string getWsUri();

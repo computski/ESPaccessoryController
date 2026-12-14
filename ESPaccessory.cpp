@@ -969,7 +969,7 @@ void checkSerial(void) {
 
 			Serial.printf("b1p0 state %d posn %d\n", virtualservoCollectionBank1[0].state, virtualservoCollectionBank1[0].position);
 			Serial.printf("b1p1 state %d posn %d\n", virtualservoCollectionBank1[1].state, virtualservoCollectionBank1[1].position);
-
+			Serial.printf("b1 last %d", PCFbank1.valueOut());
 
 			Serial.printf("power %d\n", virtualservoCollectionBank3[0].power);
 			Serial.printf("cont %d\n", virtualservoCollectionBank3[0].continuous);
@@ -1129,7 +1129,7 @@ uint8_t assertMASoutput(VIRTUALSERVO vs, uint8_t bank) {
 
 void nsESPaccessory::commandTurnout(int16_t addr, bool thrown) {
 	//find all aspects and servos with addr, and assert thrown state
-	//do this across all virctualservoCollection arrays
+	//do this across all virtualservoCollection arrays
 	
 	auto localHelper = [addr,thrown](VIRTUALSERVO& vs) {
 		if (vs.address != addr) return;
@@ -1144,20 +1144,17 @@ void nsESPaccessory::commandTurnout(int16_t addr, bool thrown) {
 		};
 
 	for (auto& vs : virtualservoCollection) { localHelper(vs); }
+	for (auto& vs : virtualservoCollectionBank1) { localHelper(vs); }
+	for (auto& vs : virtualservoCollectionBank2) { localHelper(vs); }
 	for (auto& vs : virtualservoCollectionBank3) { localHelper(vs); }
 	for (auto& vs : virtualservoCollectionBank4) { localHelper(vs); }
 
 	if (verbose) {
 		Serial.printf("address %d ", addr);
-		if (thrown) {
-			Serial.println("thrown");
-		}
-		else {
-			Serial.println("closed");
-		}
+		thrown? Serial.println("thrown"): Serial.println("closed");
 	}
-	//send the new state to the websocket clients
-	nsACCweb::sendStateToWebsocket();
+	//send the new state to the websocket clients, but only for specific DCC address
+	nsACCweb::sendStateToWebsocket(addr);
 }
 
 void nsESPaccessory::commandMAS(int16_t addr, uint8_t state) {
@@ -1174,7 +1171,7 @@ void nsESPaccessory::commandMAS(int16_t addr, uint8_t state) {
 	for (auto& vs : virtualservoCollectionBank3) { localHelper(vs); }
 	for (auto& vs : virtualservoCollectionBank4) { localHelper(vs); }
 	//send the new state to the websocket clients
-	nsACCweb::sendStateToWebsocket();
+	nsACCweb::sendStateToWebsocket(addr);
 
 }
 
@@ -1247,7 +1244,6 @@ void nsESPaccessory::setVirtualServoDefaults(void) {
 		//initialise the pin assignments move all servos and aspects to closed position
 		vs.address = 0;
 		memset(vs.aspectParameters, MAS_EMPTY_VAL, 4 * ASPECT_PARAMETER_SIZE * sizeof(int8_t));
-		vs.bank = bank;
 		vs.continuous = 0;
 			if ((bank == 1) || (bank == 2)) vs.deviceType = DEVICE_SENSOR_WPU;
 			else vs.deviceType = DEVICE_SERVO;
@@ -1292,7 +1288,6 @@ void nsESPaccessory::bootVirtualServo(void) {
 			lastBank = bank;
 		}
 
-			vs.bank = bank;
 			vs.pin = p;
 			vs.state = SERVO_BOOT;
 
@@ -1623,12 +1618,9 @@ void processDevice(void) {
 
 			case 1:
 			case 2:
-				//PCF banks can only drive low, not high.  They are open drain.
-				if ((vs.power) || (vs.ignorePowerParameter)) {
-					//actively drive the pin low?
-					if (vs.invert) break;
-					bitClear(pcfbankMask, vs.pin);
-				}
+				//at present we use PCF devices for bank1 & 2. These do not support tri state so there is no need to observe vs.power or vs.ignorePowerParameter
+				//actively drive the pin low?
+				if (!vs.invert) bitClear(pcfbankMask, vs.pin);
 				break;
 
 			case 3:
@@ -1659,12 +1651,9 @@ void processDevice(void) {
 
 			case 1:
 			case 2:
-				//PCF banks can only drive low, not high.  They are open drain.
-				if ((vs.power) || (vs.ignorePowerParameter)) {
-					//actively drive the pin low?
-					if (!vs.invert) break;
-					bitClear(pcfbankMask, vs.pin);
-				}
+				//at present we use PCF devices for bank1 & 2. These do not support tri state so there is no need to observe vs.power or vs.ignorePowerParameter
+				//actively drive the pin low?
+				if (vs.invert) bitClear(pcfbankMask, vs.pin);
 				break;
 
 			case 3:
@@ -1835,6 +1824,10 @@ void processDevice(void) {
 					if (0==activeBank) ESPservoAttach(vs.pin, false);
 					Serial.print(F("MAS/Aspect boot "));
 					Serial.println(vs.pin, DEC);
+
+					//only bank 0 can support tristate (i.e. use the vs.power parameter)
+					//and possibly in future if I use an MCP23008 for bank1 or 2
+					if (0 != activeBank) vs.ignorePowerParameter = true;
 					break;
 
 				case DEVICE_I2C:
@@ -1882,11 +1875,11 @@ void processDevice(void) {
 
 		case 1:
 			//pcf banks are written once after all 8 bits are processed
-			if (vs.pin == 8) PCFbank1.write8(pcfbankMask);
+			if (vs.pin == 7) PCFbank1.write8(pcfbankMask);
 			break;
 
 		case 2:
-			if (vs.pin == 8) PCFbank2.write8(pcfbankMask);
+			if (vs.pin == 7) PCFbank2.write8(pcfbankMask);
 			break;
 
 		}

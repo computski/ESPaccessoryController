@@ -183,9 +183,8 @@ this <B1> opcode encodes current OUTPUT levels
 				addr += (tokens[2] & 0b100000) == 0 ? 0 : 1;
 				addr++;  //DCC addresses start at 1, range 1-4096
 				
-					if (nsESPaccessory::getVerbose()) {
-						Serial.printf("qry sensor %d\n", addr);
-					};
+					if (nsESPaccessory::getVerbose()) Serial.printf("qry sensor %d\n", addr);
+					
 
 				//call out to the hardware. Preempt a L=0 response
 					//2026-08-09 rethink. if in client mode we need to respond to RECEIVE messages, then
@@ -371,7 +370,7 @@ this <B1> opcode encodes current OUTPUT levels
 	
 	//report the sensor state to the websocket so that any web clients can update their display
 	//this includes sensors with no-set zero dcc addresses.
-	nsACCweb::sendStateToWebsocket(++address, event);
+	nsACCweb::sendStateToWebsocket(++address);
 
 }
 
