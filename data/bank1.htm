@@ -12,8 +12,8 @@
 
     <script type="text/javascript">
      //let wsUri = "wss://echo.websocket.org/";  //test mode only
-      let wsUri = "ws://192.168.6.1/ws";
-      let ws;
+     let wsUri = "ws://192.168.6.1/ws";
+     let ws;
 
         //define JSON send-receive objects
 
@@ -123,6 +123,12 @@ try{
   	// Merge existing properties with updated properties using spread syntax
   	return match ? { ...existingItem, ...match } : existingItem;
 	});
+
+	if (ubank.active){
+		if (ubank.active=='true') {
+			document.getElementById("active").classList.remove('outlined-circle-red');
+			document.getElementById("active").classList.add('outlined-circle');}
+	}
 
 	repaintUI();
 
@@ -282,10 +288,18 @@ function encodeMAS(txt){
         function repaintUI() {
         try {
    	document.getElementById("btnSave").classList.remove('on');
-		
+	
+	
+
+
+	
 	if (console) console.log("repaintUI");
 	for (r=0;r<bank.pins.length;r++){repaintRow(r);}
 	return;
+
+
+
+
 	
 	//valid actions are poll|write|ok|fail
 	switch (bank.action){
@@ -543,7 +557,7 @@ style="padding-top:1vw;
        
         <br />
         <p id="debug" style="font-size:2vmin" class="nominal">debug </p>
-Bank 1. These pins are hosted on the ACC_DCC shield, address 0x38</br>
+Bank 1. &nbsp;<span id="active" class="outlined-circle-red">&#11044</span> These pins are hosted on the ACC_DCC shield, address 0x38</br>
 Pins can be WPU sensor inputs or active-low outputs. Servos are not supported.</br>
 On the shield, a diode-based occupancy detector is linked to each input</br>
 The input is also wire-OR'd with the breakout pin</br>

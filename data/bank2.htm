@@ -124,6 +124,12 @@ try{
   	return match ? { ...existingItem, ...match } : existingItem;
 	});
 
+
+	if (ubank.active){
+		if (ubank.active=='true') {
+			document.getElementById("active").classList.remove('outlined-circle-red');
+			document.getElementById("active").classList.add('outlined-circle');}
+	}
 	repaintUI();
 
 }catch(e){
@@ -283,6 +289,7 @@ function encodeMAS(txt){
         try {
    	document.getElementById("btnSave").classList.remove('on');
 		
+
 	if (console) console.log("repaintUI");
 	for (r=0;r<bank.pins.length;r++){repaintRow(r);}
 	return;
@@ -543,7 +550,7 @@ style="padding-top:1vw;
        
         <br />
         <p id="debug" style="font-size:2vmin" class="nominal">debug </p>
-Bank 2. These pins are hosted on the ACC_DCC shield, address 0x39</br>
+Bank 2.&nbsp;<span id="active" class="outlined-circle-red">&#11044</span> These pins are hosted on the ACC_DCC shield, address 0x39</br>
 Pins can be WPU sensor inputs or active-low outputs. Servos are not supported.</br>
 On the shield, a diode-based occupancy detector is linked to each input</br>
 The input is also wire-OR'd with the breakout pin</br>

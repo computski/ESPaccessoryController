@@ -15,10 +15,19 @@
         }
 
 
-.outlined-circle {
-    color: lightgreen;
-    }
+      .outlined-circle {
+            color: lightgreen;
+            /* font-size: 24px; */
+            text-shadow: -1px -1px 0 black, 1px -1px 0 black, -1px 1px 0 black, 1px 1px 0 black;
+            visibility: visible;
+        }
 
+    .outlined-circle-red {
+            color: red;
+            /* font-size: 24px; */
+            text-shadow: -1px -1px 0 black, 1px -1px 0 black, -1px 1px 0 black, 1px 1px 0 black;
+            visibility: visible;
+        }
 
         .nominal {
             visibility: hidden;

@@ -100,6 +100,18 @@ ws://192.168.6.1/ws or for test  ws://echo.websocket.org
             text-shadow: -1px -1px 0 black, 1px -1px 0 black, -1px 1px 0 black, 1px 1px 0 black;
             visibility: visible;
         }
+
+    .outlined-circle-red {
+            color: red;
+            /* font-size: 24px; */
+            text-shadow: -1px -1px 0 black, 1px -1px 0 black, -1px 1px 0 black, 1px 1px 0 black;
+            visibility: visible;
+        }
+
+
+
+
+
     </style>
 
     <script type="text/javascript">
@@ -268,7 +280,7 @@ ws://192.168.6.1/ws or for test  ws://echo.websocket.org
                 pwd.value = hardware.AP_pwd;
                 mac.value = hardware.mac;
                 version.value = hardware.version;
-                PCA.value = hardware.I2C;  //case sensitive
+                I2C.value = hardware.I2C;  //case sensitive
 
                 STA_SSID.value = hardware.STA_SSID;
                 STA_pwd.value = hardware.STA_pwd;
@@ -357,7 +369,7 @@ ws://192.168.6.1/ws or for test  ws://echo.websocket.org
             hardware.mDNS = mDNS.value;
             hardware.mode = mode.value;
 
-            hardware.I2C = PCA.value;
+            hardware.I2C = I2C.value;
 
             //if local validation fails, run a poll request instead
             hardware.action = isValid ? action : "poll";
@@ -401,7 +413,7 @@ ws://192.168.6.1/ws or for test  ws://echo.websocket.org
             <tr> <td>IP address</td><td><input type="text" id="ipAddr" /></td> </tr>
             <tr> <td>MAC</td><td><input type="text" id="mac" readonly /></td> </tr>
             <tr> <td>Version</td><td><input type="text" id="version" readonly /></td> </tr>
-<tr> <td>Has PCA modules?</td><td><select id="PCA">
+<tr> <td>Has I2C modules?</td><td><select id="I2C">
 <option value="true">Yes - I2C enabled</option>
 <option value="false">No - I2C disabled</option> </select> <td></tr>
 

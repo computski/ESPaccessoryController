@@ -128,6 +128,12 @@ try{
   return match ? { ...existingItem, ...match } : existingItem;
 });
 
+	if (ubank.active){
+		if (ubank.active=='true') {
+			document.getElementById("active").classList.remove('outlined-circle-red');
+			document.getElementById("active").classList.add('outlined-circle');}
+	}
+
          repaintUI();
 
 }catch(e){
@@ -533,7 +539,7 @@ style="padding-top:1vw;
        
         <br />
         <p id="debug" style="font-size:2vmin" class="nominal">debug </p>
-Bank 3. These pins are hosted on a PCA device, addres 0x40</br>
+Bank 3.&nbsp;<span id="active" class="outlined-circle-red">&#11044</span> These pins are hosted on a PCA device, addres 0x40</br>
 The PCA can only support Servos, Aspects and MAS.  It cannot support sensors.</br>
 Servo: click button state to toggle between Thrown and Closed.  Shift-click will set Neutral.
  </div>
