@@ -46,12 +46,12 @@ namespace nsACCweb {
 	void sendHardwareStatus(void);
 
 
-	bool discoverJRMI(IPAddress &ip, uint16_t &port);
+	bool discoverJMRI(IPAddress &ip, uint16_t &port);
 
 	bool discoverDCCESP(IPAddress& ip, uint16_t& port);
 
 	void discoverMyDCC();
-	void discoverMyJRMI();
+	void discoverMyJMRI();
 }
 
 #endif

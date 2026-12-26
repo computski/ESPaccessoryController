@@ -11,7 +11,7 @@
 that causes it to fail when serving files larger than 21kb.  The AsyncWebServer library does not have this limitation and can serve larger files without issues.
 The AsyncWebServer library also has better performance and can handle multiple connections more efficiently.  It also handles content types automatically
 
-mDNS is used to advertise this device e.g. ACC_ESP.local but we cannot reliably resolve the laptop hosting the JRMI app through the laptop name.
+mDNS is used to advertise this device e.g. ACC_ESP.local but we cannot reliably resolve the laptop hosting the JMRI app through the laptop name.
 This is because the mDNS library has some limitations (cause crashes) and also Windows by default turns off network discovery and this can only be enabled
 on a private netowrk.  So rather than force the user to weaken their laptop security, instead we have to know the laptop IP address.
 */
@@ -52,7 +52,7 @@ void getHardware(AsyncWebServerRequest* request) {
 	JsonDocument doc;
 	doc["wsUri"] = getWsUri();
 	doc["cpu"] = ESP.getCpuFreqMHz();
-	doc["hasPCA"] = nsESPaccessory::bootController.hasI2Cmodules;
+	doc["I2C"] = nsESPaccessory::bootController.hasI2Cmodules;
 	doc["heap"] = ESP.getFreeHeap();
 	
 	
@@ -349,7 +349,7 @@ void nsACCweb::processHardware(JsonDocument& doc) {
 			bootController.isDirty = true;
 		}
 
-		//clients are C:manual config | J:jrmi client autodiscover | D:dcc-esp autodiscover
+		//clients are C:manual config | J:JMRI client autodiscover | D:dcc-esp autodiscover
 		//servers are S:standalone server | L:standalone wifi server
 		//i.e. setting STA_SSID will force mode to L.  acc_esp cannot run as a client when its hosting an AP because its not expecting to support
 		//acc_esp clients itself.
@@ -537,6 +537,7 @@ void nsACCweb::processBank(JsonDocument& doc) {
 
 	// OUTPUT GENERATION 
 	if ("bank0" == doc["page"]) {
+		out["active"] = "true";
 		// Fix: Bank0 originally only sent 10 pins chunked into groups of 5
 		for (uint8_t r = 0; r < 5; r++) { localHelperOutput(virtualservoCollection[r]); }
 		sendJson(out);
@@ -546,16 +547,19 @@ void nsACCweb::processBank(JsonDocument& doc) {
 
 	//see if we can send all 8 pins in one go.
 	if ("bank1" == doc["page"]) {
+		out["active"] = nsESPaccessory::bankActive(1);
 		for (uint8_t r = 0; r < 9; r++) { localHelperOutput(virtualservoCollectionBank1[r]); }
 		sendJson(out);
 	}
 
 	if ("bank2" == doc["page"]) {
+		out["active"] = nsESPaccessory::bankActive(2);
 		for (uint8_t r = 0; r < 9; r++) { localHelperOutput(virtualservoCollectionBank2[r]); }
 		sendJson(out);
 	}
 
 	if ("bank3" == doc["page"]) {
+		out["active"] = nsESPaccessory::bankActive(3);
 		for (uint8_t r = 0; r < 5; r++) { localHelperOutput(virtualservoCollectionBank3[r]); }
 		sendJson(out);
 		pins = out["pins"].to<JsonArray>();
@@ -566,6 +570,7 @@ void nsACCweb::processBank(JsonDocument& doc) {
 	}
 
 	if ("bank4" == doc["page"]) {
+		out["active"] = nsESPaccessory::bankActive(4);
 		for (uint8_t r = 0; r < 5; r++) { localHelperOutput(virtualservoCollectionBank4[r]); }
 		sendJson(out);
 		pins = out["pins"].to<JsonArray>();
@@ -804,7 +809,7 @@ std::string nsACCweb::getWsUri() {
 #pragma endregion
 
 
-bool nsACCweb::discoverJRMI(IPAddress &ip, uint16_t &port) {
+bool nsACCweb::discoverJMRI(IPAddress &ip, uint16_t &port) {
 	// Query for devices broadcasting an HTTP service ('http' over 'tcp')
 	// Look for "_loconetovertcpserver._tcp.local."
 	int n = MDNS.queryService("loconetovertcpserver", "tcp");
@@ -861,15 +866,15 @@ void nsACCweb::discoverMyDCC() {
 	}
 }
 
-void nsACCweb::discoverMyJRMI() {
-	//COOL.  This works.  we can discover the JRMI service on the laptop along with its IP and port.
-	//we will add a checkbox "auto discover JRMI".  and also need to add a "connected" indicator
+void nsACCweb::discoverMyJMRI() {
+	//COOL.  This works.  we can discover the JMRI service on the laptop along with its IP and port.
+	//we will add a checkbox "auto discover JMRI".  and also need to add a "connected" indicator
 	//the user also has the option to manually enter dcc_esp as the host
 
 
 	//_loconetovertcpserver._tcp.local
-	//JRMI advertises this.  which is exactly what we want to discover.
-	Serial.println("Scanning for jrmi");
+	//JMRI advertises this.  which is exactly what we want to discover.
+	Serial.println("Scanning for JMRI");
 	// Query for devices broadcasting an HTTP service ('http' over 'tcp')
 	// Look for "_loconetovertcpserver._tcp.local."
 	int n = MDNS.queryService("loconetovertcpserver", "tcp");

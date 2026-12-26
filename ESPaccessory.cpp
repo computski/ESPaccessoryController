@@ -82,7 +82,7 @@ D=dump param buffer.   DELETED.
 R=reboot
 M=mode;  //toggles client or server
 X=dump WIFI and server params
-J=search for JRMI ip:port and report this
+J=search for JMRI ip:port and report this
 K=search for DCC_ESP ip:port and report this
 V = verbose
 
@@ -189,8 +189,8 @@ using namespace nsESPaccessory;
 
 /*Modes;
 * C: connect via wifi to STA SSID and act as a client (i.e. when using with ESP_DCC_controller project)
-* S: connect via wifi to STA SSID and act as a loconet host (JRMI panel pro interworks directly with this module)
-* L: act as a standalone wifi AP and act as a loconet host (JRMI panel pro interworks directly with this module)
+* S: connect via wifi to STA SSID and act as a loconet host (JMRI panel pro interworks directly with this module)
+* L: act as a standalone wifi AP and act as a loconet host (JMRI panel pro interworks directly with this module)
 * J: connect via wifi to STA SSID and look for a JMRI server on the network. connect as client.
 * D: connect via wifi to STA SSID and look for a DCC_ESP server on the network. connect as client.
 */
@@ -296,9 +296,7 @@ void nsESPaccessory::ESPaccessorySetup() {
 		//PCF devices officially top out at 100kHz, but we can run them at 200kHz overclocked. 
 		Wire.setClock(200000);
 
-		//vsc[4].deviceType = DEVICE_I2C;   //dealt with inside boot
-		//vsc[5].deviceType = DEVICE_I2C;
-
+	
 		/*I2C device scan*/
 		byte error, address;
 		int nDevices;
@@ -625,7 +623,7 @@ void bootTCPclient(void) {
 	
 	switch (bootController.Mode){
 	case 'J':
-		useManual = !nsACCweb::discoverJRMI(TCPserverIP, myPort);
+		useManual = !nsACCweb::discoverJMRI(TCPserverIP, myPort);
 		break;
 	case 'D':
 		useManual = !nsACCweb::discoverDCCESP(TCPserverIP, myPort);
@@ -849,7 +847,7 @@ void checkSerial(void) {
 		}
 
 		if (SerialBuffer[0] == 'J') {
-			nsACCweb::discoverMyJRMI();
+			nsACCweb::discoverMyJMRI();
 		}
 
 			
@@ -1600,7 +1598,7 @@ void processDevice(void) {
 			break;
 
 		case ASPECT_CLOSED:
-			//JRMI convention is closed = low, open = high
+			//JMRI convention is closed = low, open = high
 			//for pcf banks we write to an output mask and output this on the 8th bit
 			switch (activeBank) {
 
@@ -2007,4 +2005,30 @@ void nsESPaccessory::replaceAll(std::string& src, const std::string& from, const
 bool nsESPaccessory::tcpConnected() {
 	if (!clientX) return false;
 	return clientX->connected();
+}
+
+/// <summary>
+/// is this particular bank active? i.e. responds on I2C
+/// </summary>
+/// <param name="bank"></param>
+/// <returns></returns>
+std::string nsESPaccessory::bankActive(uint8_t bank) {
+	if (!bootController.hasI2Cmodules) return "false";
+
+	switch (bank) {
+	case 0:
+		return "true";
+	case 1:
+		return PCFbank1.isConnected() ? "true" : "false";
+	case 2:
+		return PCFbank2.isConnected() ? "true" : "false";
+	case 3:
+		Wire.beginTransmission(0x40);
+		return (Wire.endTransmission() == 0)? "true":"false";
+	case 4:
+		Wire.beginTransmission(0x41);
+		return (Wire.endTransmission() == 0) ? "true" : "false";
+
+	}
+	return "false";
 }

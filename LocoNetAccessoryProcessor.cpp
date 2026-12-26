@@ -200,8 +200,8 @@ this <B1> opcode encodes current OUTPUT levels
 					
 
 /*2026-08-08
-ok so as a host this works. if you poll sensor 19 from JRMI, this host will echo the message as SENT OK but will
-not generate a final RECEIVE state message if the device 19 is not present on this host.  meanwhile JRMI will broadcast
+ok so as a host this works. if you poll sensor 19 from JMRI, this host will echo the message as SENT OK but will
+not generate a final RECEIVE state message if the device 19 is not present on this host.  meanwhile JMRI will broadcast
 the first RECEIVE message on port 4234 which invites other ESP_ACC clients to respond. If they do, they need to respond 
 with a SEND message and will see that come back as a RECEIVE followed by SENT OK.  The client should not respond to this
 message else it will get stuck in a loop.  Easiest way is to put a timer on the sensor which will put a blanking delay on it
@@ -224,7 +224,7 @@ for say 2 sec after it raises an event, but this delay is cleared on sighting of
 			ON=1 for Output ON, =0 FOR output OFF
 			Note-,Immediate response of <0xB4><30><00> if command failed, otherwise no response
 
-			JRMI Panel Pro sends turnouts as 0-2047 which maps to 1-2048 in the 'real world'. It sends a turnout command twice.  First with power on, then with power off.
+			JMRI Panel Pro sends turnouts as 0-2047 which maps to 1-2048 in the 'real world'. It sends a turnout command twice.  First with power on, then with power off.
 			e.g. throw+poweron then throw+poweroff
 			*/
 
@@ -392,7 +392,7 @@ void nsLOCONETaccessoryProcessor::turnoutEvent(uint16_t address, bool isThrown){
 			ON=1 for Output ON, =0 FOR output OFF
 			Note-,Immediate response of <0xB4><30><00> if command failed, otherwise no response
 
-			JRMI Panel Pro sends turnouts as 0-2047 which maps to 1-2048 in the 'real world'. It sends a turnout command twice.  First with power on, then with power off.
+			JMRI Panel Pro sends turnouts as 0-2047 which maps to 1-2048 in the 'real world'. It sends a turnout command twice.  First with power on, then with power off.
 			e.g. throw+poweron then throw+poweroff
 			
 	*/

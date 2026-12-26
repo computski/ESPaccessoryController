@@ -87,7 +87,7 @@ namespace nsESPaccessory {
 		char STA_pwd[21] = "1122112211\0";//pwd for station
 		char tcpIP[17] = "192.168.1.121\0";   //when acting as a client, target IP to connect to
 		uint16_t tcpPort = 1234;       //when acting as a client or server, the tcp port
-		char Mode = 'J';  //C client manual config | J jrmi client autodiscover | D dcc-esp autodiscover| S server | L as standalone wifi server
+		char Mode = 'J';  //C client manual config | J JMRI client autodiscover | D dcc-esp autodiscover| S server | L as standalone wifi server
 		bool hasI2Cmodules = false; //denotes I2C modules are present
 		uint16_t PCAservoMin = 150;
 		uint16_t PCAservoMax = 600;
@@ -120,6 +120,7 @@ inline VIRTUALSERVO virtualservoCollectionBank4[16]; //PCA9685 bank
 	void setVirtualServoDefaults(void);
 	void bootVirtualServo(void);
 	bool tcpConnected();
+	std::string bankActive(uint8_t bank);
 }
 
 #endif
